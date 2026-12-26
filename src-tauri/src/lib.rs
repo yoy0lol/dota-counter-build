@@ -1,4 +1,5 @@
 pub mod engine;
+mod gsi;
 pub mod store;
 mod stratz;
 
@@ -18,7 +19,7 @@ fn now() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.a
 #[serde(rename_all = "camelCase")]
 struct Status {
     needs_token: bool, ready: bool, syncing: bool, done: usize, total: usize, matches: usize, games: usize,
-    error: Option<String>, patch: String, updated: Option<i64>, update: Option<String>, version: String,
+    error: Option<String>, patch: String, updated: Option<i64>, update: Option<String>, version: String, dota: gsi::View,
 }
 struct Core {
     dir: PathBuf,
@@ -30,7 +31,11 @@ struct Core {
     queue: Mutex<VecDeque<i64>>,
     running: tokio::sync::Mutex<()>,
     update: Mutex<Option<(Update, Vec<u8>)>>,
+    game: Mutex<gsi::Game>,
 }
+/// Lets the listener thread hold just the game part of the shared state.
+struct GameRef(Arc<Core>);
+impl std::ops::Deref for GameRef { type Target = Mutex<gsi::Game>; fn deref(&self) -> &Self::Target { &self.0.game } }
 type App<'a> = State<'a, Arc<Core>>;
 
 impl Core {
@@ -125,7 +130,16 @@ impl Core {
 }
 
 #[tauri::command]
-fn status(app: App) -> Status { app.status(|s| s.clone()) }
+fn status(app: App) -> Status {
+    let mut s = app.status(|s| s.clone());
+    let data = app.data.read().unwrap();
+    let id = |key: &str| data.as_ref()?.0.heroes.iter().find(|h| h.key == key).map(|h| h.id);
+    s.dota = gsi::View { installed: s.dota.installed, error: s.dota.error, ..app.game.lock().unwrap().view(id) };
+    s
+}
+
+#[tauri::command]
+fn connect_dota(app: App) -> Result<(), String> { gsi::install()?; app.status(|s| s.dota.installed = true); Ok(()) }
 
 #[tauri::command]
 fn heroes(app: App) -> Vec<Value> {
@@ -199,8 +213,10 @@ pub fn run() {
             let core = Arc::new(Core {
                 api: Client::new(), db: Mutex::new(store::open(&dir.join("matches.db"))?), dir,
                 status: Mutex::new(Status { needs_token: token.is_none(), version: app.package_info().version.to_string(), ..Default::default() }),
-                token: Mutex::new(token), data: RwLock::new(None), queue: Mutex::default(), running: tokio::sync::Mutex::new(()), update: Mutex::new(None),
+                token: Mutex::new(token), data: RwLock::new(None), queue: Mutex::default(), running: tokio::sync::Mutex::new(()), update: Mutex::new(None), game: Mutex::default(),
             });
+            let listening = gsi::listen(GameRef(core.clone()));
+            core.status(|s| s.dota = gsi::View { installed: gsi::installed(), error: listening.err().map(|e| e.to_string()), ..Default::default() });
             app.manage(core.clone());
             let (c, handle) = (core.clone(), app.handle().clone());
             spawn(async move { loop { c.sync().await; tokio::time::sleep(Duration::from_secs(3600)).await } });
@@ -210,7 +226,7 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![status, heroes, recommend, set_token, set_on_top, install_update])
+        .invoke_handler(tauri::generate_handler![status, heroes, recommend, set_token, set_on_top, install_update, connect_dota])
         .run(tauri::generate_context!())
         .expect("failed to start the app");
 }

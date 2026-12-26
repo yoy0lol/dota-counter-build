@@ -12,6 +12,16 @@ A small Windows app that suggests a Dota 2 build for your hero against the enemy
 1. Download the `-setup.exe` file from the [latest release](https://github.com/yoy0lol/dota-counter-build/releases/latest) and run it. The installer isn't code signed, so Windows may show a SmartScreen warning.
 2. Get a free token from [stratz.com/api](https://stratz.com/api) by logging in with Steam, and paste it into the app.
 
+## Load your game by itself
+
+1. Click **Connect Dota** in the app. It adds `gamestate_integration_counter_build.cfg` to Dota's `cfg/gamestate_integration` folder.
+2. In Steam, right-click Dota 2, open Properties and put `-gamestateintegration` in Launch Options.
+3. Restart Dota.
+
+Your hero loads once you've picked. Dota doesn't share enemy picks, so each enemy fills in after your team has seen them on the map, and you can add them by hand sooner. To turn this off, delete the settings file.
+
+## Match data
+
 The first download of match data takes several minutes. After that it refreshes daily, and the app updates itself.
 
 ## How it works
@@ -20,7 +30,7 @@ The app downloads recent high-rank winning games for every hero from [STRATZ](ht
 
 It shows what winners bought, not item win rates. In a backtest on unseen games, adjusting for enemies predicted items about 1.3% better (log loss) than a hero's usual rates, so treat it as a nudge.
 
-It never touches the Dota 2 client. Your STRATZ token is stored in plain text in the app's local data folder and is only sent to STRATZ.
+Live games come through Game State Integration, Dota's own feature for sending data to other programs. The app doesn't read Dota's memory or change the game. It listens on port 47424 on this PC only. Your STRATZ token is stored in plain text in the app's local data folder and is only sent to STRATZ.
 
 ## Develop
 

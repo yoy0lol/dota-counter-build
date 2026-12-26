@@ -71,7 +71,38 @@ function render(r) {
     <div class="talents">${[...r.talents].reverse().map(t => `<div><span class="n">Level ${t.level}</span><span><b>${tidy(t.options[0].name)}</b> ${pct(t.options[0].rate)}${t.options[0].rate < 0.6 ? ' <span class="dim">(close call)</span>' : ''}${t.of < 30 ? ` <span class="dim">(only ${t.of} games)</span>` : ''}</span><span class="dim">over ${tidy(t.options[1].name)}</span></div>`).join('')}</div></div>` : ''}
   ${r.similar.length ? `<div class="block"><h2>Closest real games</h2><p class="dim">Wins against the most of these enemies. Faded heroes aren't in your lineup.</p>${r.similar.map(g => `<div class="game"><a href="https://stratz.com/matches/${g.match}" target="_blank" rel="noopener">${new Date(g.start * 1e3).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}, ${Math.round(g.dur / 60)} min</a><div class="team">${g.enemies.map(e => heroImg(e, g.hit.includes(e) ? 'hit' : '')).join('')}</div><div class="inv">${g.items.map(i => itemImg(i)).join('')}</div></div>`).join('')}</div>` : ''}`;
 }
+// Fills the draft from the running game. Each hero is applied once per match, so manual changes stick.
+function follow(d) {
+  if (!d.match || !heroes.length) return;
+  let L = {}; try { L = JSON.parse(localStorage.getItem('live')) || {}; } catch {}
+  const before = JSON.stringify([S.me, S.foes, L.match]);
+  if (L.match !== d.match) { L = { match: d.match, hero: 0, seen: [] }; S.me = 0; S.pos = 0; S.foes = [0, 0, 0, 0, 0]; }
+  if (d.hero && d.hero !== L.hero) { L.hero = d.hero; if (S.me !== d.hero) { S.me = d.hero; S.pos = 0; } S.foes = S.foes.map(x => x === d.hero ? 0 : x); }
+  for (const e of d.enemies) {
+    if (L.seen.includes(e)) continue; L.seen.push(e);
+    if (e === S.me || S.foes.includes(e)) continue;
+    const i = S.foes.includes(0) ? S.foes.indexOf(0) : S.foes.findIndex(x => !d.enemies.includes(x)); // all five taken: a wrong guess makes room
+    if (i >= 0) S.foes[i] = e;
+  }
+  localStorage.setItem('live', JSON.stringify(L));
+  if (JSON.stringify([S.me, S.foes, L.match]) === before) return;
+  if (S.slot === null || S.slot === 'me' || S.foes[S.slot] || !S.me) advance();
+  draw(); load();
+}
+let dotaError = '';
+function showDota(d) {
+  if (d.connected) localStorage.setItem('heard', '1');
+  const el = $('#dota'), n = d.enemies.length;
+  el.className = d.match ? 'live' : 'dim'; $('#connect').hidden = d.installed;
+  const msg = dotaError || (d.error ? `Can't listen for Dota: ${esc(d.error)}` : !d.installed ? 'Load your hero and the enemies from your game by itself. This adds one settings file to your Dota folder.'
+    : d.match ? (d.hero ? `Following your game. ${n === 5 ? 'All 5 enemies found.' : `${n} of 5 enemies seen so far. You can add the rest by hand.`}` : 'Following your game. Waiting for your hero.')
+    : d.connected ? 'Dota connected. Your next game loads by itself.'
+    : localStorage.getItem('heard') ? 'Waiting for Dota to start.'
+    : 'One step left: in Steam, right-click Dota 2, open Properties, put <code>-gamestateintegration</code> in Launch Options, then restart Dota.');
+  if ($('#dota-msg').dataset.m !== msg) { $('#dota-msg').dataset.m = msg; $('#dota-msg').innerHTML = msg; }
+}
 function showStatus(s) {
+  showDota(s.dota); $('#dota').hidden = s.needsToken || !heroes.length;
   syncing = s.syncing;
   $('#setup').hidden = !s.needsToken; $('main').hidden = s.needsToken || !heroes.length;
   const el = $('#status'), when = s.updated && new Date(s.updated).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
@@ -105,11 +136,15 @@ function pin(on) {
   $('#pin').textContent = on ? 'On top: on' : 'On top: off'; invoke('set_on_top', { on });
 }
 $('#pin').addEventListener('click', () => pin(!localStorage.getItem('pin')));
+$('#connect').addEventListener('click', async () => {
+  try { await invoke('connect_dota'); dotaError = ''; } catch (e) { dotaError = esc(e); }
+  await tick();
+});
 $('#update').addEventListener('click', () => { $('#update').disabled = true; invoke('install_update').catch(() => { $('#update').disabled = false; }); });
 async function tick() {
   const s = await invoke('status');
   if (s.ready && !heroes.length) { heroes = await invoke('heroes'); byId = new Map(heroes.map(h => [h.id, h])); restore(); draw(); load(); }
-  showStatus(s); return s;
+  follow(s.dota); showStatus(s); return s;
 }
 pin(!!localStorage.getItem('pin'));
 (async function poll() { let s; try { s = await tick(); } catch (e) { console.error(e); } setTimeout(poll, s?.ready ? 3000 : 400); })();
