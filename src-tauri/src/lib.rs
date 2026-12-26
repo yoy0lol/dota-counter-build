@@ -1,0 +1,216 @@
+pub mod engine;
+pub mod store;
+mod stratz;
+
+use engine::{Constants, Ctx};
+use rusqlite::Connection;
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::{collections::VecDeque, fs, path::PathBuf, sync::{Arc, Mutex, RwLock}, time::{Duration, SystemTime, UNIX_EPOCH}};
+use stratz::{Client, Error};
+use tauri::{async_runtime::spawn, AppHandle, Manager, State, WebviewWindow};
+use tauri_plugin_updater::{Update, UpdaterExt};
+
+const DAY: i64 = 86_400_000;
+fn now() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64) }
+
+#[derive(Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Status {
+    needs_token: bool, ready: bool, syncing: bool, done: usize, total: usize, matches: usize, games: usize,
+    error: Option<String>, patch: String, updated: Option<i64>, update: Option<String>, version: String,
+}
+struct Core {
+    dir: PathBuf,
+    api: Client,
+    db: Mutex<Connection>,
+    token: Mutex<Option<String>>,
+    status: Mutex<Status>,
+    data: RwLock<Option<(Arc<Constants>, Arc<Ctx>)>>,
+    queue: Mutex<VecDeque<i64>>,
+    running: tokio::sync::Mutex<()>,
+    update: Mutex<Option<(Update, Vec<u8>)>>,
+}
+type App<'a> = State<'a, Arc<Core>>;
+
+impl Core {
+    fn status<R>(&self, f: impl FnOnce(&mut Status) -> R) -> R { f(&mut self.status.lock().unwrap()) }
+    fn token(&self) -> Option<String> { self.token.lock().unwrap().clone() }
+
+    /// Hero, item and patch lists. Cached for a day; an older copy is used when STRATZ is unreachable.
+    async fn constants(&self, token: &str) -> Result<Constants, Error> {
+        let file = self.dir.join("constants.json");
+        let cached = || fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| Constants::parse(&v));
+        let fresh = fs::metadata(&file).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a.as_millis() < DAY as u128);
+        if fresh { if let Some(c) = cached() { return Ok(c) } }
+        let fetch = async {
+            let mut a = self.api.query(token, "{constants{items{id displayName shortName stat{cost isRecipe neutralItemTier}} heroes{id displayName shortName talents{abilityId slot}} gameVersions{id name}}}").await?;
+            let mut b = self.api.query(token, "{constants{abilities{id name isTalent language{displayName}}}}").await?;
+            let mut v = a["constants"].take();
+            v["abilities"] = b["constants"]["abilities"].take();
+            Ok(v)
+        };
+        match fetch.await {
+            Ok(v) => {
+                let c = Constants::parse(&v).ok_or_else(|| Error::Other("STRATZ changed its data format. The app needs an update.".into()))?;
+                let _ = fs::write(&file, v.to_string());
+                Ok(c)
+            }
+            Err(Error::BadToken) => Err(Error::BadToken),
+            Err(e) => cached().ok_or(e),
+        }
+    }
+
+    fn rebuild(&self, c: &Arc<Constants>) -> Result<(), Error> {
+        let fail = |e: rusqlite::Error| Error::Other(format!("Database problem: {e}"));
+        let (ctx, patch, updated) = {
+            let db = self.db.lock().unwrap();
+            let (versions, patch) = store::choose_patch(&db, c).map_err(fail)?;
+            (store::load(&db, c, &versions).map_err(fail)?, patch, store::synced(&db).map_err(fail)?.into_values().max())
+        };
+        let matches = ctx.rows.iter().map(|r| r.game).collect::<std::collections::HashSet<_>>().len();
+        let games = ctx.rows.len();
+        *self.data.write().unwrap() = Some((c.clone(), Arc::new(ctx)));
+        self.status(|s| { s.ready = true; s.matches = matches; s.games = games; s.patch = patch; s.updated = updated });
+        Ok(())
+    }
+
+    async fn sync_hero(&self, token: &str, hero: i64) -> Result<(), Error> {
+        let fail = |e: rusqlite::Error| Error::Other(format!("Database problem: {e}"));
+        let (mut skip, mut total) = (0, 1);
+        while skip < total && skip < 1000 {
+            let d = self.api.query(token, &store::page_query(hero, skip)).await?;
+            let g = &d["heroStats"]["guide"][0];
+            let Some(page) = g["guides"].as_array().filter(|p| !p.is_empty()) else { break };
+            total = g["matchCount"].as_i64().unwrap_or(0);
+            store::save_page(&mut self.db.lock().unwrap(), hero, page).map_err(fail)?;
+            skip += 100;
+        }
+        store::mark_synced(&self.db.lock().unwrap(), hero, now()).map_err(fail)?;
+        Ok(())
+    }
+
+    async fn worker(&self, token: &str, c: &Arc<Constants>) -> Result<(), Error> {
+        loop {
+            let Some(hero) = self.queue.lock().unwrap().pop_front() else { return Ok(()) };
+            self.sync_hero(token, hero).await?;
+            if self.status(|s| { s.done += 1; s.done % 16 == 0 }) { self.rebuild(c)? }
+        }
+    }
+
+    async fn sync(&self) {
+        let Ok(_one) = self.running.try_lock() else { return };
+        let Some(token) = self.token() else { return self.status(|s| s.needs_token = true) };
+        let run = async {
+            let c = Arc::new(self.constants(&token).await?);
+            self.rebuild(&c)?;
+            let seen = store::synced(&self.db.lock().unwrap()).map_err(|e| Error::Other(e.to_string()))?;
+            let due: VecDeque<i64> = c.heroes.iter().map(|h| h.id).filter(|h| now() - seen.get(h).unwrap_or(&0) > DAY).collect();
+            if due.is_empty() { return Ok(()) }
+            self.status(|s| { s.syncing = true; s.done = 0; s.total = due.len() });
+            *self.queue.lock().unwrap() = due;
+            // Three at a time to hide network latency; the client still paces the total call rate.
+            let r = tokio::try_join!(self.worker(&token, &c), self.worker(&token, &c), self.worker(&token, &c));
+            self.rebuild(&c)?;
+            r.map(|_| ())
+        };
+        let r = run.await;
+        self.queue.lock().unwrap().clear();
+        self.status(|s| {
+            s.syncing = false;
+            s.error = r.as_ref().err().map(|e| e.to_string());
+            if matches!(r, Err(Error::BadToken)) { s.needs_token = true }
+        });
+    }
+}
+
+#[tauri::command]
+fn status(app: App) -> Status { app.status(|s| s.clone()) }
+
+#[tauri::command]
+fn heroes(app: App) -> Vec<Value> {
+    let data = app.data.read().unwrap();
+    let mut h: Vec<_> = data.iter().flat_map(|d| &d.0.heroes).collect();
+    h.sort_by(|a, b| a.name.cmp(&b.name));
+    h.iter().map(|h| json!({ "id": h.id, "name": h.name, "key": h.key })).collect()
+}
+
+#[tauri::command(async)]
+fn recommend(app: App, hero: i64, pos: i64, enemies: Vec<i64>) -> Result<Value, String> {
+    let (c, ctx) = app.data.read().unwrap().clone().ok_or("Still loading")?;
+    let known = |id: i64| c.heroes.iter().any(|h| h.id == id);
+    if !known(hero) || !(0..=5).contains(&pos) { return Err("Unknown hero or role".into()) }
+    let mut foes: Vec<i64> = Vec::new();
+    for e in enemies { if known(e) && e != hero && !foes.contains(&e) && foes.len() < 5 { foes.push(e) } }
+    let mut q = app.queue.lock().unwrap();
+    if let Some(i) = q.iter().position(|h| *h == hero) { q.remove(i); q.push_front(hero) }
+    drop(q);
+    Ok(engine::recommend(&c, &ctx, hero, pos, &foes))
+}
+
+#[tauri::command]
+async fn set_token(app: App<'_>, token: String) -> Result<(), String> {
+    let token = token.trim().to_string();
+    if token.is_empty() || token.chars().any(|c| c.is_whitespace() || c.is_control()) { return Err("That doesn't look like a token. Copy the whole thing and try again.".into()) }
+    app.api.query(&token, "{constants{gameVersions{id}}}").await.map_err(|e| e.to_string())?;
+    fs::write(app.dir.join("token.txt"), &token).map_err(|e| format!("Couldn't save the token: {e}"))?;
+    *app.token.lock().unwrap() = Some(token);
+    app.status(|s| { s.needs_token = false; s.error = None });
+    let core = app.inner().clone();
+    spawn(async move { core.sync().await });
+    Ok(())
+}
+
+#[tauri::command]
+fn set_on_top(window: WebviewWindow, on: bool) -> Result<(), String> { window.set_always_on_top(on).map_err(|e| e.to_string()) }
+
+#[tauri::command]
+fn install_update(app: App) -> Result<(), String> {
+    let Some((update, bytes)) = app.update.lock().unwrap().take() else { return Ok(()) };
+    update.install(bytes).map_err(|e| e.to_string()) // on Windows this closes the app and reopens the new version
+}
+
+/// Downloads a new version if there is one. At launch it installs straight away; later it waits for a
+/// click so it never closes the app mid-draft. Each version is auto-installed once at most, so a
+/// failing installer can't cause a restart loop.
+async fn check_update(handle: &AppHandle, core: &Core, at_launch: bool) {
+    if core.update.lock().unwrap().is_some() { return }
+    let Ok(updater) = handle.updater() else { return };
+    let Ok(Some(update)) = updater.check().await else { return };
+    let Ok(bytes) = update.download(|_, _| {}, || {}).await else { return };
+    let (version, tried) = (update.version.clone(), core.dir.join("last-update.txt"));
+    if at_launch && fs::read_to_string(&tried).unwrap_or_default() != version && fs::write(&tried, &version).is_ok() && update.install(&bytes).is_ok() { return }
+    *core.update.lock().unwrap() = Some((update, bytes));
+    core.status(|s| s.update = Some(version));
+}
+
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            if let Some(w) = app.get_webview_window("main") { let _ = w.unminimize(); let _ = w.set_focus(); }
+        }))
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .setup(|app| {
+            // Both variables are for development and testing.
+            let dir = std::env::var_os("COUNTER_BUILD_DIR").map(PathBuf::from).map_or_else(|| app.path().app_local_data_dir(), Ok)?;
+            fs::create_dir_all(&dir)?;
+            let token = std::env::var("STRATZ_TOKEN").ok().or_else(|| fs::read_to_string(dir.join("token.txt")).ok()).map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+            let core = Arc::new(Core {
+                api: Client::new(), db: Mutex::new(store::open(&dir.join("matches.db"))?), dir,
+                status: Mutex::new(Status { needs_token: token.is_none(), version: app.package_info().version.to_string(), ..Default::default() }),
+                token: Mutex::new(token), data: RwLock::new(None), queue: Mutex::default(), running: tokio::sync::Mutex::new(()), update: Mutex::new(None),
+            });
+            app.manage(core.clone());
+            let (c, handle) = (core.clone(), app.handle().clone());
+            spawn(async move { loop { c.sync().await; tokio::time::sleep(Duration::from_secs(3600)).await } });
+            spawn(async move {
+                let mut at_launch = true;
+                loop { check_update(&handle, &core, at_launch).await; at_launch = false; tokio::time::sleep(Duration::from_secs(4 * 3600)).await }
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![status, heroes, recommend, set_token, set_on_top, install_update])
+        .run(tauri::generate_context!())
+        .expect("failed to start the app");
+}

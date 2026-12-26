@@ -1,0 +1,27 @@
+[package]
+name = "dota-counter-build"
+version = "0.1.0"
+description = "Dota 2 item builds adjusted for the enemy lineup"
+edition = "2021"
+rust-version = "1.85"
+
+[lib]
+name = "counter_build"
+
+[build-dependencies]
+tauri-build = "2"
+
+[dependencies]
+indexmap = "2"
+reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tauri = { version = "2", features = [] }
+tauri-plugin-opener = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-updater = "2"
+tokio = { version = "1", features = ["macros", "sync", "time"] }
+
+[profile.release]
+strip = true
