@@ -13,10 +13,14 @@ pub fn open(path: &Path) -> Result<Connection> {
     Ok(db)
 }
 
+/// STRATZ rank bracket of a match, by average rank. Immortal games only: nearly every player in them is
+/// Immortal, while games averaging Divine are around half Immortal.
+const IMMORTAL: i64 = 8;
+
 /// Use the newest patch on its own. Right after a patch lands there are too few games, so step back
 /// one patch at a time until there are enough, and say so in the label.
 pub fn choose_patch(db: &Connection, c: &Constants) -> Result<(HashSet<i64>, String)> {
-    let count: HashMap<i64, i64> = db.prepare("select ver, count(*) from matches group by ver")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_>>()?;
+    let count: HashMap<i64, i64> = db.prepare("select ver, count(*) from matches where bracket = ? group by ver")?.query_map([IMMORTAL], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_>>()?;
     let (mut used, mut n) = (Vec::new(), 0);
     for v in c.versions.iter().take(4) {
         if n >= 5000 { break }
@@ -34,13 +38,12 @@ pub fn choose_patch(db: &Connection, c: &Constants) -> Result<(HashSet<i64>, Str
 
 pub fn load(db: &Connection, c: &Constants, versions: &HashSet<i64>) -> Result<Ctx> {
     let mut rows = Vec::new();
-    let mut q = db.prepare("select id, start, dur, ver, bracket, players from matches order by id")?;
-    let mut it = q.query([])?;
+    let mut q = db.prepare("select id, start, dur, ver, players from matches where bracket = ? order by id")?;
+    let mut it = q.query([IMMORTAL])?;
     while let Some(m) = it.next()? {
         let (game, start, dur, ver): (i64, i64, i64, i64) = (m.get(0)?, m.get(1)?, m.get(2)?, m.get(3)?);
-        let bracket: Option<i64> = m.get(4)?;
-        if !versions.contains(&ver) || dur < 1200 || bracket.is_some_and(|b| b > 0 && b < 7) { continue }
-        let text: String = m.get(5)?;
+        if !versions.contains(&ver) || dur < 1200 { continue }
+        let text: String = m.get(4)?;
         let Ok(ps) = serde_json::from_str::<Vec<(i64, i64, i64, i64, Vec<i64>)>>(&text) else { continue };
         for (hero, radiant, win, pos, inv) in &ps {
             if *win == 0 || *pos == 0 { continue }

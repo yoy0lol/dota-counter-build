@@ -1,6 +1,6 @@
 [package]
 name = "dota-counter-build"
-version = "0.2.0"
+version = "0.3.0"
 description = "Dota 2 item builds adjusted for the enemy lineup"
 edition = "2021"
 rust-version = "1.85"
@@ -12,6 +12,7 @@ name = "counter_build"
 tauri-build = "2"
 
 [dependencies]
+base64 = "0.23"
 indexmap = "2"
 reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls"] }
 rusqlite = { version = "0.44", features = ["bundled"] }

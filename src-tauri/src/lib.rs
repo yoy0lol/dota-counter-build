@@ -1,5 +1,6 @@
 pub mod engine;
 mod gsi;
+mod mine;
 pub mod store;
 mod stratz;
 
@@ -19,7 +20,7 @@ fn now() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.a
 #[serde(rename_all = "camelCase")]
 struct Status {
     needs_token: bool, ready: bool, syncing: bool, done: usize, total: usize, matches: usize, games: usize,
-    error: Option<String>, patch: String, updated: Option<i64>, update: Option<String>, version: String, dota: gsi::View,
+    error: Option<String>, patch: String, updated: Option<i64>, update: Option<String>, version: String, dota: gsi::View, mine: mine::View,
 }
 struct Core {
     dir: PathBuf,
@@ -32,6 +33,9 @@ struct Core {
     running: tokio::sync::Mutex<()>,
     update: Mutex<Option<(Update, Vec<u8>)>>,
     game: Mutex<gsi::Game>,
+    valve: mine::Valve,
+    steam_key: Mutex<Option<String>>,
+    reading: tokio::sync::Mutex<()>,
 }
 /// Lets the listener thread hold just the game part of the shared state.
 struct GameRef(Arc<Core>);
@@ -93,6 +97,29 @@ impl Core {
         }
         store::mark_synced(&self.db.lock().unwrap(), hero, now()).map_err(fail)?;
         Ok(())
+    }
+
+    fn account(&self) -> Option<i64> { mine::account(&self.token()?) }
+
+    /// Fetches the user's own matches that aren't stored yet, newest first.
+    async fn sync_mine(&self) {
+        let Ok(_one) = self.reading.try_lock() else { return };
+        let (key, account) = (self.steam_key.lock().unwrap().clone(), self.account());
+        let (Some(key), Some(account)) = (key, account) else { return };
+        let fail = |e: rusqlite::Error| format!("Database problem: {e}");
+        let run = async {
+            let seen = mine::known(&self.db.lock().unwrap(), account).map_err(fail)?;
+            self.status(|s| s.mine.stored = seen.len());
+            let new: Vec<_> = self.valve.history(&key, account).await?.into_iter().filter(|m| !seen.contains(&m.0)).collect();
+            for (i, (id, seq)) in new.iter().enumerate() {
+                self.status(|s| s.mine.left = new.len() - i);
+                let Some(m) = self.valve.details(&key, *id, *seq).await? else { continue };
+                if mine::save(&self.db.lock().unwrap(), account, &m).map_err(fail)? { self.status(|s| s.mine.stored += 1) }
+            }
+            Ok::<_, String>(())
+        };
+        let r = run.await;
+        self.status(|s| { s.mine.left = 0; s.mine.error = r.err() });
     }
 
     async fn worker(&self, token: &str, c: &Arc<Constants>) -> Result<(), Error> {
@@ -162,6 +189,34 @@ fn recommend(app: App, hero: i64, pos: i64, enemies: Vec<i64>) -> Result<Value, 
     Ok(engine::recommend(&c, &ctx, hero, pos, &foes))
 }
 
+#[tauri::command(async)]
+fn recent(app: App, hero: i64, enemies: Vec<i64>, must: Vec<i64>, limit: usize) -> Result<Value, String> {
+    let (c, ctx) = app.data.read().unwrap().clone().ok_or("Still loading")?;
+    Ok(engine::recent(&c, &ctx, hero, &enemies, &must, limit.min(200)))
+}
+
+#[tauri::command(async)]
+fn my_games(app: App, hero: i64, ranked: bool, limit: i64) -> Result<Value, String> {
+    let (c, _) = app.data.read().unwrap().clone().ok_or("Still loading")?;
+    let account = app.account().ok_or("Couldn't tell which Steam account is yours from the STRATZ token.")?;
+    let db = app.db.lock().unwrap();
+    mine::games(&db, &c, account, hero, ranked, limit.clamp(1, 500)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_steam_key(app: App<'_>, key: String) -> Result<(), String> {
+    let key = key.trim().to_string();
+    if !mine::valid_key(&key) { return Err("That doesn't look like a Steam key. It's 32 letters and numbers.".into()) }
+    let account = app.account().ok_or("Couldn't tell which Steam account is yours from the STRATZ token.")?;
+    app.valve.history(&key, account).await?;
+    fs::write(app.dir.join("steam-key.txt"), &key).map_err(|e| format!("Couldn't save the key: {e}"))?;
+    *app.steam_key.lock().unwrap() = Some(key);
+    app.status(|s| s.mine = mine::View { has_key: true, stored: s.mine.stored, ..Default::default() });
+    let core = app.inner().clone();
+    spawn(async move { core.sync_mine().await });
+    Ok(())
+}
+
 #[tauri::command]
 async fn set_token(app: App<'_>, token: String) -> Result<(), String> {
     let token = token.trim().to_string();
@@ -210,14 +265,20 @@ pub fn run() {
             let dir = std::env::var_os("COUNTER_BUILD_DIR").map(PathBuf::from).map_or_else(|| app.path().app_local_data_dir(), Ok)?;
             fs::create_dir_all(&dir)?;
             let token = std::env::var("STRATZ_TOKEN").ok().or_else(|| fs::read_to_string(dir.join("token.txt")).ok()).map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+            let steam_key = std::env::var("STEAM_API_KEY").ok().or_else(|| fs::read_to_string(dir.join("steam-key.txt")).ok()).map(|k| k.trim().to_string()).filter(|k| mine::valid_key(k));
+            let db = store::open(&dir.join("matches.db"))?;
+            mine::create(&db)?;
             let core = Arc::new(Core {
-                api: Client::new(), db: Mutex::new(store::open(&dir.join("matches.db"))?), dir,
-                status: Mutex::new(Status { needs_token: token.is_none(), version: app.package_info().version.to_string(), ..Default::default() }),
+                api: Client::new(), db: Mutex::new(db), dir, valve: mine::Valve::new(), reading: tokio::sync::Mutex::new(()),
+                status: Mutex::new(Status { needs_token: token.is_none(), version: app.package_info().version.to_string(), mine: mine::View { has_key: steam_key.is_some(), ..Default::default() }, ..Default::default() }),
+                steam_key: Mutex::new(steam_key),
                 token: Mutex::new(token), data: RwLock::new(None), queue: Mutex::default(), running: tokio::sync::Mutex::new(()), update: Mutex::new(None), game: Mutex::default(),
             });
             let listening = gsi::listen(GameRef(core.clone()));
             core.status(|s| s.dota = gsi::View { installed: gsi::installed(), error: listening.err().map(|e| e.to_string()), ..Default::default() });
             app.manage(core.clone());
+            let m = core.clone();
+            spawn(async move { loop { m.sync_mine().await; tokio::time::sleep(Duration::from_secs(180)).await } });
             let (c, handle) = (core.clone(), app.handle().clone());
             spawn(async move { loop { c.sync().await; tokio::time::sleep(Duration::from_secs(3600)).await } });
             spawn(async move {
@@ -226,7 +287,7 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![status, heroes, recommend, set_token, set_on_top, install_update, connect_dota])
+        .invoke_handler(tauri::generate_handler![status, heroes, recommend, recent, my_games, set_steam_key, set_token, set_on_top, install_update, connect_dota])
         .run(tauri::generate_context!())
         .expect("failed to start the app");
 }

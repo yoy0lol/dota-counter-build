@@ -2,7 +2,7 @@
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Dota 2 counter build</title><link rel="stylesheet" href="style.css"></head>
 <body>
-<header><h1>Counter build</h1><p id="status" role="status"></p><div class="bar"><button id="update" hidden></button><button id="pin" aria-pressed="false">On top: off</button></div></header>
+<header><h1>Counter build</h1><p id="status" role="status"></p><div class="bar"><button id="update" hidden></button><button id="mine-btn" aria-pressed="false" hidden>My games</button><button id="pin" aria-pressed="false">On top: off</button></div></header>
 <form id="setup" hidden>
   <h2>Connect STRATZ</h2>
   <p>The match data comes from STRATZ. You need your own free token, once.</p>
@@ -18,6 +18,17 @@
     <div class="slots"><div><h2>You</h2><div id="me"></div></div><div class="foes"><h2>Enemies</h2><div id="foes"></div></div></div>
     <div class="tools"><input id="q" type="search" placeholder="Search heroes, Enter to pick" aria-label="Search heroes" autocomplete="off"><button id="clear">Clear enemies</button></div>
     <div id="grid"></div>
+  </section>
+  <section id="mine" hidden aria-label="My recent games">
+    <form id="steam" hidden>
+      <h2>My recent games</h2>
+      <p>This list comes from Valve, which has games STRATZ misses. It needs your free Steam key, once.</p>
+      <ol><li>Open <a href="https://steamcommunity.com/dev/apikey" target="_blank" rel="noopener">steamcommunity.com/dev/apikey</a> and copy your key. If it asks for a domain, type <code>localhost</code>.</li><li>Paste it here.</li></ol>
+      <label for="steam-key">Steam key</label>
+      <div class="tools"><input id="steam-key" type="password" autocomplete="off" spellcheck="false" required><button>Connect</button></div>
+      <p id="steam-msg" role="alert"></p><p class="dim">It's saved on this PC and only sent to Valve.</p>
+    </form>
+    <div id="wins"></div>
   </section>
   <section id="out" aria-live="polite" aria-label="Recommended build"></section>
 </main>

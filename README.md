@@ -5,7 +5,7 @@ A small Windows app that suggests a Dota 2 build for your hero against the enemy
 - a build order, from starting items to late game, with typical timings
 - items that winners buy more, or less, against those enemies, and which enemy is the reason
 - skill order and talents
-- the closest real games
+- recent games of your hero against that lineup, where you choose which enemies must be in the game
 
 ## Install
 
@@ -20,17 +20,21 @@ A small Windows app that suggests a Dota 2 build for your hero against the enemy
 
 Your hero loads once you've picked. Dota doesn't share enemy picks, so each enemy fills in after your team has seen them on the map, and you can add them by hand sooner. To turn this off, delete the settings file.
 
+## My games
+
+**My games** lists your own last 100 games with the result, score, enemies and items, plus your win and loss count. **Find similar** under a game finds Immortal wins with your hero against the enemies you choose from it. It uses Valve's Dota API because STRATZ doesn't have every game. It needs a free [Steam Web API key](https://steamcommunity.com/dev/apikey), and Expose Public Match Data turned on in Dota's settings.
+
 ## Match data
 
 The first download of match data takes several minutes. After that it refreshes daily, and the app updates itself.
 
 ## How it works
 
-The app downloads recent high-rank winning games for every hero from [STRATZ](https://stratz.com). An exact five-hero lineup almost never repeats, so it measures how each enemy hero shifts each item's purchase rate, then combines the five. Small samples are pulled toward what all heroes in that role buy against the same enemy.
+The app downloads recent winning games for every hero from [STRATZ](https://stratz.com) and uses only those with an Immortal average rank. An exact five-hero lineup almost never repeats, so it measures how each enemy hero shifts each item's purchase rate, then combines the five. Small samples are pulled toward what all heroes in that role buy against the same enemy.
 
 It shows what winners bought, not item win rates. In a backtest on unseen games, adjusting for enemies predicted items about 1.3% better (log loss) than a hero's usual rates, so treat it as a nudge.
 
-Live games come through Game State Integration, Dota's own feature for sending data to other programs. The app doesn't read Dota's memory or change the game. It listens on port 47424 on this PC only. Your STRATZ token is stored in plain text in the app's local data folder and is only sent to STRATZ.
+Live games come through Game State Integration, Dota's own feature for sending data to other programs. The app doesn't read Dota's memory or change the game. It listens on port 47424 on this PC only. Your STRATZ token and Steam key are stored in plain text in the app's local data folder. The token is only sent to STRATZ and the key only to Valve.
 
 ## Develop
 

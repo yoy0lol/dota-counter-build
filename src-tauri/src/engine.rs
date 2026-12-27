@@ -63,7 +63,7 @@ impl Constants {
         let shard = c["items"].as_array()?.iter().find(|i| i["shortName"] == "aghanims_shard")?["id"].as_i64()?;
         Some(Self { items, abilities, heroes, versions, shard })
     }
-    fn info(&self, id: i64) -> Value {
+    pub fn info(&self, id: i64) -> Value {
         match self.items.get(&id) {
             Some(i) => json!({ "id": id, "key": i.key, "name": i.name, "cost": i.cost }),
             None => json!({ "id": id, "key": "", "name": "Unknown", "cost": 0 }),
@@ -270,14 +270,6 @@ pub fn recommend(c: &Constants, ctx: &Ctx, hero: i64, wanted: i64, enemies: &[i6
         Some(json!({ "level": level, "of": of, "options": order.map(|k| json!({ "name": ability(ids[k]).1, "rate": n[k] as f64 / of as f64 })) }))
     }).collect();
 
-    let set: HashSet<i64> = enemies.iter().copied().collect();
-    let mut similar: Vec<(&Row, Vec<i64>)> = games.iter().map(|r| (*r, r.enemies.iter().copied().filter(|e| set.contains(e)).collect::<Vec<_>>())).filter(|x| !x.1.is_empty()).collect();
-    similar.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(b.0.start.cmp(&a.0.start)));
-    let similar: Vec<Value> = similar.iter().take(6).map(|(r, hit)| json!({
-        "match": r.game, "start": r.start, "dur": r.dur, "enemies": r.enemies, "hit": hit,
-        "items": r.inv.iter().map(|i| c.info(*i)).collect::<Vec<_>>(),
-    })).collect();
-
     let mut early: Vec<(i64, f64, Option<i64>)> = early.iter().map(|(i, n)| (*i, *n as f64 / n_logs, when(*i))).filter(|x| x.1 >= 0.2).collect();
     early.sort_by(|a, b| desc(a.1, b.1));
     early.truncate(6);
@@ -296,6 +288,42 @@ pub fn recommend(c: &Constants, ctx: &Ctx, hero: i64, wanted: i64, enemies: &[i6
         "hero": hero, "pos": pos, "roles": roles_json, "games": games.len(), "logged": logs.len(),
         "start": start, "early": early.iter().map(|(i, r, t)| { let mut v = c.info(*i); v["rate"] = json!(r); v["time"] = json!(t); v }).collect::<Vec<_>>(),
         "steps": steps, "swaps": swaps, "situational": list(&situational), "less": list(&less), "others": list(&others),
-        "shard": shard, "skills": skills, "talents": talents, "similar": similar,
+        "shard": shard, "skills": skills, "talents": talents,
     })
+}
+
+/// Winning games of a hero in any role. Every enemy in `must` has to be in the game. Games sharing the most of
+/// the lineup come first, newest first among equals. `counts` is how many games would be left with each enemy required.
+pub fn recent(c: &Constants, ctx: &Ctx, hero: i64, enemies: &[i64], must: &[i64], limit: usize) -> Value {
+    let fits: Vec<&Row> = ctx.rows.iter().filter(|r| r.hero == hero && must.iter().all(|e| r.enemies.contains(e))).collect();
+    let counts: Vec<usize> = enemies.iter().map(|e| fits.iter().filter(|r| r.enemies.contains(e)).count()).collect();
+    let mut games: Vec<(&Row, Vec<i64>)> = fits.into_iter().map(|r| (r, r.enemies.iter().copied().filter(|e| enemies.contains(e)).collect::<Vec<_>>()))
+        .filter(|x| enemies.is_empty() || !x.1.is_empty()).collect();
+    games.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(b.0.start.cmp(&a.0.start)));
+    json!({ "total": games.len(), "counts": counts, "games": games.iter().take(limit).map(|(r, hit)| json!({
+        "match": r.game, "start": r.start, "dur": r.dur, "pos": r.pos, "enemies": r.enemies, "hit": hit,
+        "items": r.inv.iter().map(|i| c.info(*i)).collect::<Vec<_>>(),
+    })).collect::<Vec<_>>() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recent_games_respect_must_haves() {
+        let row = |game, hero, enemies: [i64; 5]| Row { game, start: game, dur: 1800, hero, pos: 1, inv: vec![], enemies: enemies.to_vec() };
+        let rows = vec![row(1, 9, [1, 2, 3, 4, 5]), row(2, 9, [1, 2, 6, 7, 8]), row(3, 9, [1, 6, 7, 8, 10]), row(4, 9, [6, 7, 8, 10, 11]), row(5, 8, [1, 2, 3, 4, 5])];
+        let guides = Guides::new();
+        let ctx = Ctx { model: Model::build(&rows, &guides, 0), rows, guides };
+        let c = Constants { items: HashMap::new(), abilities: HashMap::new(), heroes: vec![], versions: vec![], shard: 0 };
+        let run = |foes: &[i64], must: &[i64]| {
+            let v = recent(&c, &ctx, 9, foes, must, 10);
+            (v["games"].as_array().unwrap().iter().map(|g| g["match"].as_i64().unwrap()).collect::<Vec<_>>(), v["counts"].clone())
+        };
+        assert_eq!(run(&[1, 2, 3], &[]), (vec![1, 2, 3], json!([3, 2, 1])), "closest lineup first");
+        assert_eq!(run(&[1, 2, 3], &[2]), (vec![1, 2], json!([2, 2, 1])));
+        assert_eq!(run(&[1, 3, 10], &[3, 10]), (vec![], json!([0, 0, 0])));
+        assert_eq!(run(&[], &[]).0, vec![4, 3, 2, 1], "newest first without a lineup");
+    }
 }

@@ -6,14 +6,15 @@ const tidy = s => esc(String(s).replace(/[+-]?\{[^}]*\}%?\s*/g, '')); // some ta
 const pct = x => Math.round(x * 100) + '%';
 const clock = t => t == null ? '' : `${Math.floor(Math.max(t, 0) / 60)}:${String(Math.max(t, 0) % 60).padStart(2, '0')}`;
 let heroes = [], byId = new Map(), lastGames = -1, req = 0, syncing = false;
-const S = { me: 0, foes: [0, 0, 0, 0, 0], pos: 0, slot: 'me' };
+const S = { me: 0, foes: [0, 0, 0, 0, 0], pos: 0, slot: 'me', must: new Set(), show: 6 };
 const heroImg = (id, cls = '') => { const h = byId.get(id); return h ? `<img class="${cls}" src="${CDN}heroes/${h.key}.png" alt="${esc(h.name)}" title="${esc(h.name)}">` : ''; };
 const itemImg = (i, cls = '') => `<img class="${cls}" src="${CDN}items/${i.key}.png" alt="${esc(i.name)}" title="${esc(i.name)}">`;
 
-const save = () => localStorage.setItem('draft', [S.me, S.pos, ...S.foes].join(','));
+const save = () => { localStorage.setItem('draft', [S.me, S.pos, ...S.foes].join(',')); localStorage.setItem('must', [...S.must].join(',')); };
 function restore() {
   const v = (localStorage.getItem('draft') || '').split(',').map(Number); if (v.length !== 7) return;
   const ok = x => byId.has(x) ? x : 0; S.me = ok(v[0]); S.pos = v[1] >= 1 && v[1] <= 5 ? v[1] : 0; S.foes = v.slice(2).map(ok); advance();
+  S.must = new Set((localStorage.getItem('must') || '').split(',').map(Number).filter(x => S.foes.includes(x) && x));
 }
 function advance() { const i = S.foes.indexOf(0); S.slot = !S.me ? 'me' : i >= 0 ? i : null; }
 function draw() {
@@ -31,14 +32,15 @@ function pick(id) {
   if ([S.me, ...S.foes].includes(id)) return;
   if (S.slot === null) return;
   if (S.slot === 'me') { S.me = id; S.pos = 0; } else S.foes[S.slot] = id;
-  $('#q').value = ''; advance(); draw(); load();
+  $('#q').value = ''; advance(); draw(); load(); if (W.open) showWins(false);
 }
 async function load() {
-  save(); if (!S.me) { $('#out').innerHTML = '<p class="empty">Pick your hero, then add the enemies as they get drafted.</p>'; return; }
+  for (const e of S.must) if (!S.foes.includes(e)) S.must.delete(e);
+  S.show = 6; save(); if (!S.me) { $('#out').innerHTML = '<p class="empty">Pick your hero, then add the enemies as they get drafted.</p>'; return; }
   const n = ++req;
   try {
     const r = await invoke('recommend', { hero: S.me, pos: S.pos, enemies: S.foes.filter(Boolean) });
-    if (n === req) render(r);
+    if (n === req) { render(r); await loadRecent(); }
   } catch (e) { if (n === req) $('#out').innerHTML = `<p class="empty">Couldn't work out a build: ${esc(e)}</p>`; }
 }
 const change = s => { const now = Math.round(s.rate * 100), was = Math.round(s.base * 100), d = now - was; return Math.abs(d) >= 3 ? `<span class="${d > 0 ? 'up' : 'down'}">${d > 0 ? '▲' : '▼'} usually ${was}%</span>` : ''; };
@@ -51,10 +53,10 @@ const rows = (list, up) => list.map(s => `<div class="row">${itemImg(s, 'i')}<b>
 function render(r) {
   const name = byId.get(S.me).name, foes = S.foes.filter(Boolean), total = r.roles.reduce((a, x) => a + x.games, 0);
   const roles = r.roles.filter(x => x.games && (x.games / total >= 0.05 || x.pos === r.pos)).map(x => `<button class="${x.pos === r.pos ? 'on' : ''}" aria-pressed="${x.pos === r.pos}" data-pos="${x.pos}">${ROLE[x.pos]} <span class="dim">${x.games}</span></button>`).join('');
-  if (!r.games) { $('#out').innerHTML = `<p class="empty">${syncing ? `No ${esc(name)} games stored yet. They're downloading, and this page updates by itself.` : `STRATZ has no high-rank ${esc(name)} games to learn from on this patch, so there's no build to show.`}</p>`; return; }
+  if (!r.games) { $('#out').innerHTML = `<p class="empty">${syncing ? `No ${esc(name)} games stored yet. They're downloading, and this page updates by itself.` : `STRATZ has no Immortal ${esc(name)} wins to learn from on this patch, so there's no build to show.`}</p>`; return; }
   const chip = (i, t) => `<div class="chip">${itemImg(i)}${t}</div>`;
-  $('#out').innerHTML = `<div class="top"><h2>${esc(name)}, ${ROLE[r.pos].toLowerCase()}</h2><div class="roles">${roles}</div>
-    <p class="dim">From ${r.games} high-rank wins this patch.${r.games < 100 ? ' That is a small sample, so treat the numbers as rough.' : ''}</p></div>
+  $('#out').innerHTML = `<div class="top"><h2>${esc(name)}, ${ROLE[r.pos].toLowerCase()}</h2><div class="roles">${roles}<button id="jump">Recent games ↓</button></div>
+    <p class="dim">From ${r.games} Immortal wins this patch.${r.games < 100 ? ' That is a small sample, so treat the numbers as rough.' : ''}</p></div>
   <div class="block"><h2>Proposed build order</h2><p class="dim">${foes.length ? 'For this lineup. ' : ''}Buy from top to bottom. The % is how many winning players finish with the item. You only have 6 slots, so sell the early items late in the game.</p>
     <ol class="order">
     ${r.start ? `<li><span class="n">Start</span><div class="chips">${r.start.items.map(i => chip(i, (i.qty > 1 ? i.qty + '× ' : '') + esc(i.name))).join('')}${r.start.left >= 50 ? `<p class="dim left">${r.start.left} gold left for extra Branches or Tangos</p>` : ''}</div></li>` : ''}
@@ -69,13 +71,13 @@ function render(r) {
   ${r.skills ? `<div class="block"><h2>Skill order</h2><p class="dim">The most common exact order, used in ${r.skills.games} of ${r.skills.of} games. Talents left out.</p><div class="skills">${r.skills.order.map((a, i) => `<div><img src="${CDN}abilities/${a.key}.png" alt="${esc(a.name)}" title="${esc(a.name)}">${i + 1}</div>`).join('')}</div></div>` : ''}
   ${r.talents.length ? `<div class="block"><h2>Talents</h2><p class="dim">Pick the one in bold. The % is how many winning players chose it over the other.</p>
     <div class="talents">${[...r.talents].reverse().map(t => `<div><span class="n">Level ${t.level}</span><span><b>${tidy(t.options[0].name)}</b> ${pct(t.options[0].rate)}${t.options[0].rate < 0.6 ? ' <span class="dim">(close call)</span>' : ''}${t.of < 30 ? ` <span class="dim">(only ${t.of} games)</span>` : ''}</span><span class="dim">over ${tidy(t.options[1].name)}</span></div>`).join('')}</div></div>` : ''}
-  ${r.similar.length ? `<div class="block"><h2>Closest real games</h2><p class="dim">Wins against the most of these enemies. Faded heroes aren't in your lineup.</p>${r.similar.map(g => `<div class="game"><a href="https://stratz.com/matches/${g.match}" target="_blank" rel="noopener">${new Date(g.start * 1e3).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}, ${Math.round(g.dur / 60)} min</a><div class="team">${g.enemies.map(e => heroImg(e, g.hit.includes(e) ? 'hit' : '')).join('')}</div><div class="inv">${g.items.map(i => itemImg(i)).join('')}</div></div>`).join('')}</div>` : ''}`;
+<div class="block" id="recent"></div>`;
 }
 // Fills the draft from the running game. Each hero is applied once per match, so manual changes stick.
 function follow(d) {
   if (!d.match || !heroes.length) return;
   let L = {}; try { L = JSON.parse(localStorage.getItem('live')) || {}; } catch {}
-  const before = JSON.stringify([S.me, S.foes, L.match]);
+  const was = S.me, before = JSON.stringify([S.me, S.foes, L.match]);
   if (L.match !== d.match) { L = { match: d.match, hero: 0, seen: [] }; S.me = 0; S.pos = 0; S.foes = [0, 0, 0, 0, 0]; }
   if (d.hero && d.hero !== L.hero) { L.hero = d.hero; if (S.me !== d.hero) { S.me = d.hero; S.pos = 0; } S.foes = S.foes.map(x => x === d.hero ? 0 : x); }
   for (const e of d.enemies) {
@@ -87,7 +89,7 @@ function follow(d) {
   localStorage.setItem('live', JSON.stringify(L));
   if (JSON.stringify([S.me, S.foes, L.match]) === before) return;
   if (S.slot === null || S.slot === 'me' || S.foes[S.slot] || !S.me) advance();
-  draw(); load();
+  draw(); load(); if (W.open && S.me !== was) showWins(false); // your hero just loaded, so show its build
 }
 let dotaError = '';
 function showDota(d) {
@@ -101,7 +103,46 @@ function showDota(d) {
     : 'One step left: in Steam, right-click Dota 2, open Properties, put <code>-gamestateintegration</code> in Launch Options, then restart Dota.');
   if ($('#dota-msg').dataset.m !== msg) { $('#dota-msg').dataset.m = msg; $('#dota-msg').innerHTML = msg; }
 }
+// Real Immortal wins of a hero against a lineup. Enemies switched on must be in every game shown.
+// Used for the current draft and, under one of the user's own games, for that game's lineup.
+const latest = {};
+async function showGames(el, { hero, foes, must, show, title }) {
+  const n = latest[el.id] = (latest[el.id] || 0) + 1, req = [...must], who = esc(byId.get(hero)?.name ?? 'this hero');
+  let r; try { r = await invoke('recent', { hero, enemies: foes, must: req, limit: show }); } catch (e) { console.error(e); return; }
+  if (n !== latest[el.id] || !el.isConnected) return;
+  const names = req.map(e => esc(byId.get(e).name)), held = el.contains(document.activeElement) && document.activeElement.dataset.must;
+  el.innerHTML = `<h2>${title}</h2><p class="dim">Immortal games this patch that ${who} won.${foes.length ? ' Click an enemy to require them in every game. The number is how many games that leaves.' : ' Add enemies to narrow them down.'}</p>
+    ${foes.length ? `<div class="must">${foes.map((e, i) => { const on = must.has(e); return `<button data-must="${e}" aria-pressed="${on}" ${!on && !r.counts[i] ? 'disabled' : ''}>${heroImg(e)}<span>${on ? 'Required' : r.counts[i]}</span></button>`; }).join('')}</div>` : ''}
+    ${r.total ? `<p class="dim">${r.total.toLocaleString()} ${r.total === 1 ? 'game' : 'games'}${names.length ? ` against ${names.join(' and ')}` : ''}. ${foes.length ? 'Closest lineups first, then newest.' : 'Newest first.'} To watch one, copy its ID and search for it in Dota under Watch. Older replays may be gone.</p>`
+      : `<p class="empty">No games against ${names.length ? `${names.join(' and ')} together` : 'any of these heroes'}. ${names.length ? 'Click one again to stop requiring it.' : ''}</p>`}
+    ${r.games.map(g => `<div class="game"><div class="when"><a href="https://stratz.com/matches/${g.match}" target="_blank" rel="noopener">${new Date(g.start * 1e3).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}, ${Math.round(g.dur / 60)} min</a><span class="dim">${ROLE[g.pos]}</span></div><div class="team">${g.enemies.map(e => heroImg(e, g.hit.includes(e) || !foes.length ? 'hit' : '')).join('')}</div><div class="inv">${g.items.map(i => itemImg(i)).join('')}</div><button data-copy="${g.match}">Copy ID</button></div>`).join('')}
+    ${r.total > r.games.length && show < 200 ? '<button class="more" data-more>Show more</button>' : ''}`;
+  if (held) el.querySelector(`[data-must="${held}"]`)?.focus();
+}
+const loadRecent = () => $('#recent') && showGames($('#recent'), { hero: S.me, foes: S.foes.filter(Boolean), must: S.must, show: S.show, title: 'Recent games' });
+const like = { match: 0, hero: 0, foes: [], must: new Set(), show: 6, title: 'Immortal games like this one' }; // the user's game being compared
+const loadSimilar = () => $('#similar') && showGames($('#similar'), like);
+
+// The user's own games.
+const W = { open: false, ranked: localStorage.getItem('wins-ranked') !== '', hero: false, show: 15, req: 0, last: '' };
+function showWins(open) { W.open = open; $('#mine').hidden = !open; $('#out').hidden = open; $('#mine-btn').setAttribute('aria-pressed', open); W.last = ''; tick(); }
+async function loadWins(m) {
+  const key = JSON.stringify([m, S.me, W.ranked, W.hero, W.show]); if (!W.open || key === W.last) return; W.last = key;
+  $('#steam').hidden = m.hasKey; $('#wins').hidden = !m.hasKey; if (!m.hasKey) return;
+  const n = ++W.req, me = byId.get(S.me), only = W.hero && me;
+  let r; try { r = await invoke('my_games', { hero: only ? S.me : 0, ranked: W.ranked, limit: W.show }); } catch (e) { if (n === W.req) $('#wins').innerHTML = `<p class="empty">${esc(e)}</p>`; return; }
+  if (n !== W.req) return;
+  const held = document.activeElement?.closest?.('#wins') && document.activeElement.id;
+  $('#wins').innerHTML = `<div class="top"><h2>My recent games</h2><div class="roles"><button id="w-ranked" class="${W.ranked ? 'on' : ''}" aria-pressed="${W.ranked}">Ranked only</button>${me ? `<button id="w-hero" class="${only ? 'on' : ''}" aria-pressed="${!!only}">${esc(me.name)} only</button>` : ''}</div>
+    <p class="record"><b class="up">${r.wins} ${r.wins === 1 ? 'win' : 'wins'}</b>, <b class="down">${r.total - r.wins} ${r.total - r.wins === 1 ? 'loss' : 'losses'}</b> <span class="dim">in ${r.total} ${W.ranked ? 'ranked ' : ''}${r.total === 1 ? 'game' : 'games'}${only ? ` on ${esc(me.name)}` : ''}.${m.left ? ` Loading ${m.left} more.` : ''}</span></p>${m.error ? `<p class="down">${esc(m.error)}</p>` : ''}</div>
+    ${r.games.map(g => `<div class="game played ${g.win ? 'won' : 'lost'}"><b class="result">${g.win ? 'Win' : 'Loss'}</b><div class="me">${heroImg(g.hero)}</div><div class="when"><a href="https://stratz.com/matches/${g.match}" target="_blank" rel="noopener">${new Date(g.start * 1e3).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}</a><span class="dim">${Math.round(g.dur / 60)} min${g.ranked ? '' : ', not ranked'}</span></div><b class="kda" title="Kills / deaths / assists">${g.kda.map(x => x ?? 0).join(' / ')}</b><div class="team">${g.enemies.map(e => heroImg(e, 'hit')).join('')}</div><div class="inv">${g.items.map(i => itemImg(i)).join('')}</div><div class="acts"><button data-like="${g.match}" aria-expanded="${like.match === g.match}">${like.match === g.match ? 'Close' : 'Find similar'}</button><button data-copy="${g.match}">Copy ID</button></div></div>${like.match === g.match ? '<div id="similar"></div>' : ''}`).join('')
+      || (m.left ? '' : '<p class="empty">No games here yet.</p>')}
+    ${r.total > r.games.length ? '<button id="w-more" class="more">Show more</button>' : ''}`;
+  W.games = r.games; loadSimilar();
+  if (held) document.getElementById(held)?.focus();
+}
 function showStatus(s) {
+  $('#mine-btn').hidden = s.needsToken || !heroes.length; loadWins(s.mine);
   showDota(s.dota); $('#dota').hidden = s.needsToken || !heroes.length;
   syncing = s.syncing;
   $('#setup').hidden = !s.needsToken; $('main').hidden = s.needsToken || !heroes.length;
@@ -120,6 +161,22 @@ document.addEventListener('click', e => {
     if (S.slot === k && k !== 'me' && S.foes[k]) { S.foes[k] = 0; load(); } // second click on a filled enemy slot empties it
     S.slot = k; draw(); $('#q').focus();
   } else if (b.dataset.pos) { S.pos = +b.dataset.pos; load(); }
+  else if (b.dataset.must) {
+    const e = +b.dataset.must, mine = b.closest('#similar'), q = mine ? like : S;
+    q.must.has(e) ? q.must.delete(e) : q.must.add(e); q.show = 6;
+    if (mine) loadSimilar(); else { save(); loadRecent(); }
+  } else if (b.dataset.like) {
+    const g = W.games.find(g => g.match === +b.dataset.like), open = like.match !== g.match;
+    Object.assign(like, { match: open ? g.match : 0, hero: g.hero, foes: g.enemies, must: new Set(), show: 6 });
+    W.last = ''; tick().then(() => $(`[data-like="${g.match}"]`)?.focus());
+  }
+  else if (b.dataset.copy) navigator.clipboard.writeText(b.dataset.copy).then(() => { b.textContent = 'Copied'; }, () => { b.textContent = b.dataset.copy; });
+  else if (b.id === 'mine-btn') showWins(!W.open);
+  else if (b.id === 'w-ranked') { W.ranked = !W.ranked; localStorage.setItem('wins-ranked', W.ranked ? '1' : ''); W.show = 15; tick(); }
+  else if (b.id === 'w-hero') { W.hero = !W.hero; W.show = 15; tick(); }
+  else if (b.id === 'w-more') { W.show += 15; tick(); }
+  else if ('more' in b.dataset) { if (b.closest('#similar')) { like.show += 12; loadSimilar(); } else { S.show += 12; loadRecent(); } }
+  else if (b.id === 'jump') $('#recent').scrollIntoView({ behavior: 'smooth' });
   else if (b.id === 'clear') { S.foes = [0, 0, 0, 0, 0]; advance(); draw(); load(); }
 });
 $('#q').addEventListener('input', draw);
@@ -128,6 +185,13 @@ $('#setup').addEventListener('submit', async e => {
   e.preventDefault(); const b = $('#setup button'), msg = $('#setup-msg');
   b.disabled = true; msg.className = 'dim'; msg.textContent = 'Checking…';
   try { await invoke('set_token', { token: $('#token').value }); $('#token').value = ''; msg.textContent = ''; await tick(); }
+  catch (err) { msg.className = 'down'; msg.textContent = err; }
+  b.disabled = false;
+});
+$('#steam').addEventListener('submit', async e => {
+  e.preventDefault(); const b = $('#steam button'), msg = $('#steam-msg');
+  b.disabled = true; msg.className = 'dim'; msg.textContent = 'Checking…';
+  try { await invoke('set_steam_key', { key: $('#steam-key').value }); $('#steam-key').value = ''; msg.textContent = ''; await tick(); }
   catch (err) { msg.className = 'down'; msg.textContent = err; }
   b.disabled = false;
 });
