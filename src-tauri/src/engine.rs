@@ -32,7 +32,7 @@ pub struct Constants {
     pub versions: Vec<(i64, String)>,
     pub shard: i64,
 }
-pub struct Row { pub game: i64, pub start: i64, pub dur: i64, pub hero: i64, pub pos: i64, pub inv: Vec<i64>, pub enemies: Vec<i64> }
+pub struct Row { pub game: i64, pub start: i64, pub dur: i64, pub hero: i64, pub pos: i64, pub inv: Vec<i64>, pub allies: Vec<i64>, pub enemies: Vec<i64> }
 pub struct Guide { pub buys: Vec<(i64, i64)>, pub skills: Vec<i64> }
 pub type Guides = HashMap<(i64, i64), Guide>;
 
@@ -301,7 +301,7 @@ pub fn recent(c: &Constants, ctx: &Ctx, hero: i64, enemies: &[i64], must: &[i64]
         .filter(|x| enemies.is_empty() || !x.1.is_empty()).collect();
     games.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(b.0.start.cmp(&a.0.start)));
     json!({ "total": games.len(), "counts": counts, "games": games.iter().take(limit).map(|(r, hit)| json!({
-        "match": r.game, "start": r.start, "dur": r.dur, "pos": r.pos, "enemies": r.enemies, "hit": hit,
+        "match": r.game, "start": r.start, "dur": r.dur, "pos": r.pos, "allies": r.allies, "enemies": r.enemies, "hit": hit,
         "items": r.inv.iter().map(|i| c.info(*i)).collect::<Vec<_>>(),
     })).collect::<Vec<_>>() })
 }
@@ -312,7 +312,7 @@ mod tests {
 
     #[test]
     fn recent_games_respect_must_haves() {
-        let row = |game, hero, enemies: [i64; 5]| Row { game, start: game, dur: 1800, hero, pos: 1, inv: vec![], enemies: enemies.to_vec() };
+        let row = |game, hero, enemies: [i64; 5]| Row { game, start: game, dur: 1800, hero, pos: 1, inv: vec![], allies: vec![20, 21, 22, 23], enemies: enemies.to_vec() };
         let rows = vec![row(1, 9, [1, 2, 3, 4, 5]), row(2, 9, [1, 2, 6, 7, 8]), row(3, 9, [1, 6, 7, 8, 10]), row(4, 9, [6, 7, 8, 10, 11]), row(5, 8, [1, 2, 3, 4, 5])];
         let guides = Guides::new();
         let ctx = Ctx { model: Model::build(&rows, &guides, 0), rows, guides };

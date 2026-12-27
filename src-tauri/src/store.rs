@@ -49,6 +49,7 @@ pub fn load(db: &Connection, c: &Constants, versions: &HashSet<i64>) -> Result<C
             if *win == 0 || *pos == 0 { continue }
             rows.push(Row { game, start, dur, hero: *hero, pos: *pos,
                 inv: inv.iter().copied().filter(|i| c.items.get(i).is_some_and(|x| x.full)).collect(),
+                allies: ps.iter().filter(|p| p.1 == *radiant && p.0 != *hero).map(|p| p.0).collect(),
                 enemies: ps.iter().filter(|p| p.1 != *radiant).map(|p| p.0).collect() });
         }
     }

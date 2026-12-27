@@ -1,6 +1,6 @@
 [package]
 name = "dota-counter-build"
-version = "0.3.0"
+version = "0.3.1"
 description = "Dota 2 item builds adjusted for the enemy lineup"
 edition = "2021"
 rust-version = "1.85"

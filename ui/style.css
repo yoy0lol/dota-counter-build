@@ -34,7 +34,8 @@ h3{margin-top:16px}.swap{display:flex;gap:12px;align-items:center;padding:5px 0}
 .skills{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}.skills div{text-align:center;font-size:12px;color:var(--dim)}.skills img{width:42px;height:42px;border-radius:3px;display:block}
 .game{display:flex;gap:14px;align-items:center;flex-wrap:wrap;padding:8px 0}.game+.game{border-top:1px solid #252b30}.when{min-width:120px}.when a{display:block}.game button{margin-left:auto;padding:4px 10px;font-size:13px;min-width:80px}.more{padding:7px 16px;margin-top:8px}
 .must{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}.must button{padding:0 0 3px;width:78px;overflow:hidden;font-size:13px;color:var(--dim)}.must img{width:100%;height:42px;object-fit:cover;display:block;margin-bottom:3px}.must [aria-pressed=true]{border-color:var(--foe);outline:1px solid var(--foe);color:var(--text)}.must :disabled{opacity:.4;cursor:default}
-.team{display:flex;gap:3px}.team img{width:42px;height:24px;object-fit:cover;border-radius:2px;opacity:.3}.team img.hit{opacity:1}
+.team{display:flex;gap:3px}.team img{width:42px;height:24px;object-fit:cover;border-radius:2px;opacity:.4}.team img.hit{opacity:1}.team img.self{outline:2px solid var(--me)}
+.teams{display:grid;grid-template-columns:32px auto;gap:5px 6px;align-items:center;font-size:12px}
 .inv{display:flex;gap:3px}.inv img{width:36px;height:26px;object-fit:cover;border-radius:2px}
 a{color:var(--me)}footer{padding-top:8px;padding-bottom:24px}.empty{padding:40px 0;color:var(--dim)}
 @media(max-width:900px){main{grid-template-columns:minmax(0,1fr)}.draft{position:static}#grid{max-height:230px}}
