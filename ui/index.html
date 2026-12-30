@@ -2,7 +2,7 @@
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Dota 2 counter build</title><link rel="stylesheet" href="style.css"></head>
 <body>
-<header><h1>Counter build</h1><p id="status" role="status"></p><div class="bar"><button id="update" hidden></button><button id="mine-btn" aria-pressed="false" hidden>My games</button><button id="pin" aria-pressed="false">On top: off</button></div></header>
+<header><h1>Counter build</h1><p id="status" role="status"></p><div class="bar"><button id="update" hidden></button><button id="midway-btn" aria-pressed="false" hidden>Midway of Madness</button><button id="mine-btn" aria-pressed="false" hidden>My games</button><button id="pin" aria-pressed="false">On top: off</button></div></header>
 <form id="setup" hidden>
   <h2>Connect STRATZ</h2>
   <p>The match data comes from STRATZ. You need your own free token, once.</p>
@@ -30,8 +30,10 @@
     </form>
     <div id="wins"></div>
   </section>
+  <section id="tiers" hidden aria-label="Midway of Madness heroes"></section>
+  <section id="event" hidden aria-live="polite" aria-label="Midway of Madness build"></section>
   <section id="out" aria-live="polite" aria-label="Recommended build"></section>
 </main>
-<footer><span id="version"></span> Powered by <a href="https://stratz.com" target="_blank" rel="noopener">STRATZ</a></footer>
+<footer><span id="version"></span> Powered by <a href="https://stratz.com" target="_blank" rel="noopener">STRATZ</a> and Valve</footer>
 <script src="app.js" type="module"></script>
 </body></html>

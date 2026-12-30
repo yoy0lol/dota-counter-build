@@ -1,4 +1,5 @@
 pub mod engine;
+pub mod event;
 mod gsi;
 mod mine;
 pub mod store;
@@ -20,8 +21,11 @@ fn now() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.a
 #[serde(rename_all = "camelCase")]
 struct Status {
     needs_token: bool, ready: bool, syncing: bool, done: usize, total: usize, matches: usize, games: usize,
-    error: Option<String>, patch: String, updated: Option<i64>, update: Option<String>, version: String, dota: gsi::View, mine: mine::View,
+    error: Option<String>, patch: String, updated: Option<i64>, update: Option<String>, version: String, dota: gsi::View, mine: mine::View, event: EventStatus,
 }
+#[derive(Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EventStatus { runs: usize, left: usize, error: Option<String> }
 struct Core {
     dir: PathBuf,
     api: Client,
@@ -36,6 +40,8 @@ struct Core {
     valve: mine::Valve,
     steam_key: Mutex<Option<String>>,
     reading: tokio::sync::Mutex<()>,
+    event: RwLock<Option<Arc<event::Model>>>,
+    sampling: tokio::sync::Mutex<()>,
 }
 /// Lets the listener thread hold just the game part of the shared state.
 struct GameRef(Arc<Core>);
@@ -122,6 +128,34 @@ impl Core {
         self.status(|s| { s.mine.left = 0; s.mine.error = r.err() });
     }
 
+    fn rebuild_event(&self) -> Result<(), String> {
+        let runs = event::load(&self.db.lock().unwrap()).map_err(|e| format!("Database problem: {e}"))?;
+        self.status(|s| s.event.runs = runs.len());
+        *self.event.write().unwrap() = (!runs.is_empty()).then(|| Arc::new(event::Model::build(&runs)));
+        Ok(())
+    }
+
+    /// Tops up the event runs. Only used once someone opens that page, since it is a few hundred calls the first time.
+    async fn sync_event(&self) {
+        let Ok(_one) = self.sampling.try_lock() else { return };
+        let Some(key) = self.steam_key.lock().unwrap().clone() else { return };
+        let fail = |e: rusqlite::Error| format!("Database problem: {e}");
+        let run = async {
+            self.rebuild_event()?;
+            let newest = self.valve.newest(&key).await?;
+            let todo = event::missing(&self.db.lock().unwrap(), newest).map_err(fail)?;
+            for (i, slot) in todo.iter().enumerate() {
+                self.status(|s| s.event.left = todo.len() - i);
+                let matches = self.valve.feed(&key, slot * event::STEP).await?;
+                event::save(&mut self.db.lock().unwrap(), *slot, &matches).map_err(fail)?;
+                if i % 15 == 14 { self.rebuild_event()? }
+            }
+            self.rebuild_event()
+        };
+        let r = run.await;
+        self.status(|s| { s.event.left = 0; s.event.error = r.err() });
+    }
+
     async fn worker(&self, token: &str, c: &Arc<Constants>) -> Result<(), Error> {
         loop {
             let Some(hero) = self.queue.lock().unwrap().pop_front() else { return Ok(()) };
@@ -194,6 +228,16 @@ fn recent(app: App, hero: i64, enemies: Vec<i64>, must: Vec<i64>, limit: usize) 
     let (c, ctx) = app.data.read().unwrap().clone().ok_or("Still loading")?;
     Ok(engine::recent(&c, &ctx, hero, &enemies, &must, limit.min(200)))
 }
+
+#[tauri::command]
+fn midway(app: App) -> Value {
+    let core = app.inner().clone();
+    spawn(async move { core.sync_event().await });
+    app.event.read().unwrap().as_ref().map_or(Value::Null, |m| m.list())
+}
+
+#[tauri::command(async)]
+fn midway_hero(app: App, hero: i64) -> Value { app.event.read().unwrap().as_ref().map_or(Value::Null, |m| m.hero(hero)) }
 
 #[tauri::command(async)]
 fn my_games(app: App, hero: i64, ranked: bool, limit: i64) -> Result<Value, String> {
@@ -268,8 +312,9 @@ pub fn run() {
             let steam_key = std::env::var("STEAM_API_KEY").ok().or_else(|| fs::read_to_string(dir.join("steam-key.txt")).ok()).map(|k| k.trim().to_string()).filter(|k| mine::valid_key(k));
             let db = store::open(&dir.join("matches.db"))?;
             mine::create(&db)?;
+            event::create(&db)?;
             let core = Arc::new(Core {
-                api: Client::new(), db: Mutex::new(db), dir, valve: mine::Valve::new(), reading: tokio::sync::Mutex::new(()),
+                api: Client::new(), db: Mutex::new(db), dir, valve: mine::Valve::new(), reading: tokio::sync::Mutex::new(()), event: RwLock::new(None), sampling: tokio::sync::Mutex::new(()),
                 status: Mutex::new(Status { needs_token: token.is_none(), version: app.package_info().version.to_string(), mine: mine::View { has_key: steam_key.is_some(), ..Default::default() }, ..Default::default() }),
                 steam_key: Mutex::new(steam_key),
                 token: Mutex::new(token), data: RwLock::new(None), queue: Mutex::default(), running: tokio::sync::Mutex::new(()), update: Mutex::new(None), game: Mutex::default(),
@@ -287,7 +332,7 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![status, heroes, recommend, recent, my_games, set_steam_key, set_token, set_on_top, install_update, connect_dota])
+        .invoke_handler(tauri::generate_handler![status, heroes, recommend, recent, my_games, midway, midway_hero, set_steam_key, set_token, set_on_top, install_update, connect_dota])
         .run(tauri::generate_context!())
         .expect("failed to start the app");
 }

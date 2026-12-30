@@ -34,11 +34,11 @@ pub fn installed() -> bool {
 }
 
 #[derive(Default)]
-pub struct Game { heard: Option<Instant>, live: bool, id: String, key: String, time: i64, hero: String, order: Vec<String>, seen: HashMap<String, (u32, u32)> }
+pub struct Game { heard: Option<Instant>, live: bool, id: String, key: String, time: i64, hero: String, midway: bool, order: Vec<String>, seen: HashMap<String, (u32, u32)> }
 
 #[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct View { pub installed: bool, pub error: Option<String>, pub connected: bool, #[serde(rename = "match")] pub game: Option<String>, pub hero: i64, pub enemies: Vec<i64> }
+pub struct View { pub installed: bool, pub error: Option<String>, pub connected: bool, #[serde(rename = "match")] pub game: Option<String>, pub midway: bool, pub hero: i64, pub enemies: Vec<i64> }
 
 impl Game {
     pub fn update(&mut self, v: &Value) {
@@ -55,6 +55,7 @@ impl Game {
             *self = Game { heard: self.heard, live: true, id: id.into(), key: if id == "0" { format!("local-{started}") } else { id.into() }, ..Default::default() };
         }
         self.time = time;
+        self.midway = v["map"]["customgamename"].as_str().is_some_and(|n| n.contains("dark_carnival"));
         if let Some(h) = v["hero"]["name"].as_str().and_then(|n| n.strip_prefix("npc_dota_hero_")) { self.hero = h.into() }
 
         // Other icon types also carry hero names, including heroes that aren't in the match.
@@ -81,7 +82,7 @@ impl Game {
     pub fn view(&self, id: impl Fn(&str) -> Option<i64>) -> View {
         let connected = self.heard.is_some_and(|t| t.elapsed() < Duration::from_secs(HEARTBEAT * 3));
         if !connected || !self.live { return View { connected, ..Default::default() } }
-        View { connected, game: Some(self.key.clone()), hero: id(&self.hero).unwrap_or(0), enemies: self.enemies().into_iter().filter_map(id).collect(), ..Default::default() }
+        View { connected, game: Some(self.key.clone()), midway: self.midway, hero: id(&self.hero).unwrap_or(0), enemies: self.enemies().into_iter().filter_map(id).collect(), ..Default::default() }
     }
 }
 

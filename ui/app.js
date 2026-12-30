@@ -76,6 +76,10 @@ function render(r) {
 // Fills the draft from the running game. Each hero is applied once per match, so manual changes stick.
 function follow(d) {
   if (!d.match || !heroes.length) return;
+  if (d.midway) { // an event run has no enemy heroes, so show your event build instead
+    const now = `${d.match}/${d.hero}`; if (!d.hero || M.live === now) return;
+    M.live = now; M.hero = d.hero; if (!M.open) view('midway'); return;
+  }
   let L = {}; try { L = JSON.parse(localStorage.getItem('live')) || {}; } catch {}
   const was = S.me, before = JSON.stringify([S.me, S.foes, L.match]);
   if (L.match !== d.match) { L = { match: d.match, hero: 0, seen: [] }; S.me = 0; S.pos = 0; S.foes = [0, 0, 0, 0, 0]; }
@@ -123,9 +127,53 @@ const loadRecent = () => $('#recent') && showGames($('#recent'), { hero: S.me, f
 const like = { match: 0, hero: 0, foes: [], must: new Set(), show: 6, title: 'Immortal games like this one' }; // the user's game being compared
 const loadSimilar = () => $('#similar') && showGames($('#similar'), like);
 
+// Midway of Madness, the co-op event: which heroes, items, skills and teammates win.
+const M = { open: false, hero: +localStorage.getItem('midway-hero') || 0, list: null, last: '', at: 0, live: '', req: 0 };
+// One page at a time: the build, the user's games, or the event.
+function view(page) {
+  W.open = page === 'mine'; M.open = page === 'midway';
+  $('#mine').hidden = !W.open; $('#out').hidden = W.open || M.open; $('.draft').hidden = M.open; $('#tiers').hidden = $('#event').hidden = !M.open;
+  $('#mine-btn').setAttribute('aria-pressed', W.open); $('#midway-btn').setAttribute('aria-pressed', M.open);
+  W.last = M.last = ''; tick();
+}
+const art = i => i.icon ? itemImg({ key: i.icon, name: i.name }) : `<span class="noart" title="${esc(i.name)}">${esc(i.name)}</span>`;
+async function loadMidway(e, hasKey) {
+  if (!M.open) return;
+  const stale = Date.now() - M.at > (e.error ? 60e3 : 600e3), key = JSON.stringify([e.runs, !!e.left, e.error, M.hero, hasKey]); // asking for the list also tops up the runs
+  if (M.list && $('#m-left')) $('#m-left').textContent = e.left ? ` Downloading more: ${e.left} calls to go.` : '';
+  if (key === M.last && !stale) return; M.last = key; M.at = Date.now();
+  if (!hasKey) { $('#tiers').innerHTML = ''; $('#event').innerHTML = '<h2>Midway of Madness</h2><p>These builds come from Valve\'s match feed, which needs your free Steam key, once.</p><button class="more" data-key>Add my Steam key</button>'; return; }
+  const n = ++M.req; let list, r;
+  try { list = await invoke('midway'); if (list && !list.heroes.some(h => h.id === M.hero)) M.hero = list.heroes[0]?.id ?? 0; r = list && M.hero ? await invoke('midway_hero', { hero: M.hero }) : null; }
+  catch (err) { if (n === M.req) $('#event').innerHTML = `<p class="empty">${esc(err)}</p>`; return; }
+  if (n !== M.req) return; M.list = list;
+  const bad = e.error ? `<p class="down">${esc(e.error)}</p>` : '';
+  if (!r) { $('#tiers').innerHTML = ''; $('#event').innerHTML = `<h2>Midway of Madness</h2><p class="empty">Downloading recent runs. The first builds show up in about a minute.</p>${bad}`; return; }
+  const held = document.activeElement?.dataset?.event, top = $('#tiers .ranks')?.scrollTop || 0;
+  $('#tiers').innerHTML = `<h2>Heroes that win most</h2><p class="dim">Win rate over ${list.runs.toLocaleString()} runs. The average is ${pct(list.rate)}.<span id="m-left"></span></p>${bad}
+    <div class="ranks">${list.heroes.map((h, i) => `<button data-event="${h.id}" class="${h.id === M.hero ? 'on' : ''}" aria-pressed="${h.id === M.hero}"><span class="dim">${i + 1}</span>${heroImg(h.id)}<span>${esc(byId.get(h.id)?.name ?? 'Unknown hero')}</span><b class="${h.rate >= list.rate + 0.02 ? 'up' : h.rate <= list.rate - 0.02 ? 'down' : ''}">${pct(h.rate)}</b></button>`).join('')}</div>`;
+  $('#tiers .ranks').scrollTop = top; if (held) $(`[data-event="${held}"]`)?.focus();
+  if (e.left) $('#m-left').textContent = ` Downloading more: ${e.left} calls to go.`;
+  $('#event').innerHTML = eventBuild(r, list);
+}
+function eventBuild(r, list) {
+  const name = esc(byId.get(r.id)?.name ?? 'Unknown hero'), day = t => new Date(t * 1e3).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  const odds = i => { const now = Math.round(i.rate * 100), was = Math.round(r.finalRate * 100); return `<span class="${now > was ? 'up' : now < was ? 'down' : ''}">${now}% win</span>`; };
+  const row = (i, n) => `<li><span class="n">${n}</span><div class="step">${art(i)}<b>${esc(i.name)}</b><span class="dim">${i.cost.toLocaleString()} gold</span>${odds(i)}<span class="dim">in ${pct(i.share)} of wins</span>${i.antique && i.parts.length ? `<div class="made dim">Event item. Made from ${i.parts.map(p => `${art(p)}${esc(p.name)}`).join(' + ')}</div>` : ''}</div></li>`;
+  const small = i => `<div class="chip wide">${art(i)}${esc(i.name)}<br>${odds(i)}</div>`;
+  return `<div class="top"><h2>${name} in Midway of Madness</h2><p>Wins <b>${pct(r.rate)}</b> of runs. The average hero wins ${pct(r.all)}.</p>
+    <p class="dim">From ${r.runs.toLocaleString()} runs, ${day(list.from)} to ${day(list.to)}, all difficulties together. Valve's data doesn't include difficulty, souvenirs or augments.${r.finals < 250 ? ' That is a small sample, so treat the numbers as rough.' : ''}</p></div>
+  <div class="block"><h2>Winning build</h2><p class="dim">${name} wins ${pct(r.finalRate)} of runs that reach the end. The % on each item is that number for players who had it, compared with players who had about the same gold.</p>
+    ${r.build.length ? `<ol class="order">${r.build.map((i, n) => row(i, n + 1)).join('')}</ol><p class="dim">Boots first, then cheapest to most expensive. Purchase times aren't in the data, so buy whichever the shop offers first.</p>` : '<p class="empty">Not enough runs for a build yet.</p>'}</div>
+  ${r.backups.length ? `<div class="block"><h2>If the shop doesn't have those</h2><p class="dim">Next best items, strongest first.</p><div class="chips">${r.backups.map(small).join('')}</div></div>` : ''}
+  ${r.weak.length ? `<div class="block"><h2>Popular but weaker</h2><p class="dim">Players buy these often, and win less with them than with the same gold spent elsewhere.</p><div class="chips">${r.weak.map(small).join('')}</div></div>` : ''}
+  ${r.skills.length ? `<div class="block"><h2>Skill order</h2><p class="dim">The typical order in winning runs. Talents left out.</p><div class="skills">${r.skills.map((a, i) => `<div>${a.icon ? `<img src="${CDN}abilities/${a.icon}.png" alt="${esc(a.name)}" title="${esc(a.name)}">` : `<span class="noart" title="${esc(a.name)}">${esc(a.name)}</span>`}${i + 1}</div>`).join('')}</div></div>` : ''}
+  ${r.mates.length ? `<div class="block"><h2>Best teammates</h2><p class="dim">Win rate when ${name} plays with them. Click one to see their build.</p><div class="mates">${r.mates.map(m => `<button data-event="${m.id}">${heroImg(m.id)}<span>${esc(byId.get(m.id)?.name ?? 'Unknown hero')}</span><b>${pct(m.rate)}</b></button>`).join('')}</div></div>` : ''}`;
+}
+
 // The user's own games.
 const W = { open: false, ranked: localStorage.getItem('wins-ranked') !== '', hero: false, show: 15, req: 0, last: '' };
-function showWins(open) { W.open = open; $('#mine').hidden = !open; $('#out').hidden = open; $('#mine-btn').setAttribute('aria-pressed', open); W.last = ''; tick(); }
+function showWins(open) { view(open ? 'mine' : ''); }
 async function loadWins(m) {
   const key = JSON.stringify([m, S.me, W.ranked, W.hero, W.show]); if (!W.open || key === W.last) return; W.last = key;
   $('#steam').hidden = m.hasKey; $('#wins').hidden = !m.hasKey; if (!m.hasKey) return;
@@ -143,6 +191,7 @@ async function loadWins(m) {
 }
 function showStatus(s) {
   $('#mine-btn').hidden = s.needsToken || !heroes.length; loadWins(s.mine);
+  $('#midway-btn').hidden = $('#mine-btn').hidden; loadMidway(s.event, s.mine.hasKey);
   showDota(s.dota); $('#dota').hidden = s.needsToken || !heroes.length;
   syncing = s.syncing;
   $('#setup').hidden = !s.needsToken; $('main').hidden = s.needsToken || !heroes.length;
@@ -156,6 +205,9 @@ function showStatus(s) {
 document.addEventListener('click', e => {
   const b = e.target.closest('button'); if (!b) return;
   if (b.dataset.hero) pick(+b.dataset.hero);
+  else if (b.dataset.event) { M.hero = +b.dataset.event; localStorage.setItem('midway-hero', M.hero); if (b.closest('.mates')) scrollTo({ top: 0, behavior: 'smooth' }); tick(); }
+  else if ('key' in b.dataset) showWins(true);
+  else if (b.id === 'midway-btn') view(M.open ? '' : 'midway');
   else if (b.dataset.slot) {
     const k = b.dataset.slot === 'me' ? 'me' : +b.dataset.slot;
     if (S.slot === k && k !== 'me' && S.foes[k]) { S.foes[k] = 0; load(); } // second click on a filled enemy slot empties it

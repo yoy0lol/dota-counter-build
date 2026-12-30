@@ -6,10 +6,10 @@ use rusqlite::{params, Connection, Result as Sql};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{collections::HashSet, time::Duration};
-use tokio::time::sleep;
+use tokio::{sync::Mutex, time::{sleep, sleep_until, Instant}};
 
 const RANKED: i64 = 7;
-const GAP: Duration = Duration::from_secs(1); // Valve asks for about one call a second
+const GAP: Duration = Duration::from_millis(1600); // Valve asks for about one call a second and refuses some even then
 
 #[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,14 +24,16 @@ pub fn account(token: &str) -> Option<i64> {
     id.as_i64().or_else(|| id.as_str()?.parse().ok()).filter(|i| *i > 0)
 }
 
-pub struct Valve(reqwest::Client);
+pub struct Valve { http: reqwest::Client, next: Mutex<Instant> }
 impl Valve {
-    pub fn new() -> Self { Self(reqwest::Client::builder().timeout(Duration::from_secs(30)).build().expect("HTTP client")) }
+    pub fn new() -> Self { Self { http: reqwest::Client::builder().timeout(Duration::from_secs(30)).build().expect("HTTP client"), next: Mutex::new(Instant::now()) } }
     async fn get(&self, key: &str, method: &str, args: &str) -> Result<Value, String> {
         let mut problem = String::new();
-        for wait in [2, 5, 0] {
-            sleep(GAP).await;
-            match self.0.get(format!("https://api.steampowered.com/IDOTA2Match_570/{method}/v1/?key={key}&{args}")).send().await {
+        for wait in [4, 10, 20, 0] {
+            // One queue for everything that uses the key.
+            let at = { let mut n = self.next.lock().await; let at = (*n).max(Instant::now()); *n = at + GAP; at };
+            sleep_until(at).await;
+            match self.http.get(format!("https://api.steampowered.com/IDOTA2Match_570/{method}/v1/?key={key}&{args}")).send().await {
                 Err(_) => problem = "Couldn't reach Valve. Check your internet connection.".into(),
                 Ok(r) => match r.status().as_u16() {
                     200 => match r.json::<Value>().await { Ok(mut v) => return Ok(v["result"].take()), Err(_) => problem = "Valve sent an unreadable answer.".into() },
@@ -49,6 +51,15 @@ impl Valve {
         let r = self.get(key, "GetMatchHistory", &format!("account_id={account}&matches_requested=100")).await?;
         if r["status"].as_i64() != Some(1) { return Err("Valve isn't sharing your matches. In Dota's settings, turn on Expose Public Match Data.".into()) }
         Ok(r["matches"].as_array().into_iter().flatten().filter_map(|m| Some((m["match_id"].as_i64()?, m["match_seq_num"].as_i64()?))).collect())
+    }
+    /// The sequence number of the newest match anywhere.
+    pub async fn newest(&self, key: &str) -> Result<i64, String> {
+        self.get(key, "GetMatchHistory", "matches_requested=1").await?["matches"][0]["match_seq_num"].as_i64().ok_or_else(|| "Valve's match list is empty right now.".into())
+    }
+    /// 100 matches of every kind, starting at a sequence number.
+    pub async fn feed(&self, key: &str, seq: i64) -> Result<Vec<Value>, String> {
+        let mut r = self.get(key, "GetMatchHistoryBySequenceNum", &format!("start_at_match_seq_num={seq}&matches_requested=100")).await?;
+        Ok(match r["matches"].take() { Value::Array(m) => m, _ => vec![] })
     }
     pub async fn details(&self, key: &str, id: i64, seq: i64) -> Result<Option<Value>, String> {
         let mut r = self.get(key, "GetMatchHistoryBySequenceNum", &format!("start_at_match_seq_num={seq}&matches_requested=1")).await?;

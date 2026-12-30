@@ -24,6 +24,12 @@ Your hero loads once you've picked. Dota doesn't share enemy picks, so each enem
 
 **My games** lists your own last 100 games with the result, score, enemies and items, plus your win and loss count. **Find similar** under a game finds Immortal wins with your hero against the enemies you choose from it. It uses Valve's Dota API because STRATZ doesn't have every game. It needs a free [Steam Web API key](https://steamcommunity.com/dev/apikey), and Expose Public Match Data turned on in Dota's settings.
 
+## Midway of Madness
+
+**Midway of Madness** covers the co-op event: heroes ranked by win rate, and for each one a six-item winning build, backups, weaker popular items, skill order and best teammates. It uses the same Steam key as My games. The first time you open it, it downloads about five days of recent runs, which takes around ten minutes, and builds appear while it loads.
+
+Items are compared only among runs that reached the end, and against players with about the same gold, because rich runs win more whatever they buy. In a test on unseen runs, players who had four of the six suggested items won 80% of runs that reached the end, against 61% with one. Against equally rich players the gap was about 9 points. Some slots are close calls, and items there can change as new runs come in. Builds are a pattern in past runs, not proof that an item causes the win. Valve's data has no difficulty, souvenirs, augments or purchase times.
+
 ## Match data
 
 The first download of match data takes several minutes. After that it refreshes daily, and the app updates itself.
