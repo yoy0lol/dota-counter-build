@@ -1,4 +1,4 @@
-//! STRATZ client with pacing. The token is only ever sent to api.stratz.com.
+//! STRATZ client with pacing, and plain downloads of public data. The token is only ever sent to api.stratz.com.
 use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::{sync::Mutex, time::{sleep_until, sleep, Instant}};
@@ -34,6 +34,10 @@ impl Client {
         let mut j: Value = r.json().await.map_err(|_| (Error::Other(format!("STRATZ sent an unreadable answer (HTTP {code}).")), short))?;
         if j["errors"].is_null() && j["data"].is_object() { return Ok(j["data"].take()) }
         Err((Error::Other(j["errors"][0]["message"].as_str().unwrap_or("STRATZ returned an error.").to_string()), short))
+    }
+    /// Public data from another site, without the token.
+    pub async fn public(&self, url: &str, params: &[(&str, &str)]) -> Option<Value> {
+        self.http.get(reqwest::Url::parse_with_params(url, params).ok()?).header("user-agent", "dota-counter-build").send().await.ok()?.error_for_status().ok()?.json().await.ok()
     }
     pub async fn query(&self, token: &str, query: &str) -> Result<Value, Error> {
         for _ in 0..2 {

@@ -9,7 +9,10 @@ pub fn open(path: &Path) -> Result<Connection> {
     db.execute_batch("pragma journal_mode=wal;
         create table if not exists matches(id integer primary key, start int, dur int, ver int, rank int, bracket int, players text);
         create table if not exists guides(match_id int, hero int, buys text, skills text, primary key(match_id,hero));
-        create table if not exists synced(hero int primary key, at int);")?;
+        create table if not exists synced(hero int primary key, at int);
+        create table if not exists neutral(match_id int, hero int, held text, primary key(match_id,hero));")?;
+    // Games stored before neutral items were collected have to be fetched once more.
+    if db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? < 1 { db.execute_batch("begin; delete from synced; pragma user_version=1; commit;")? }
     Ok(db)
 }
 
@@ -61,12 +64,16 @@ pub fn load(db: &Connection, c: &Constants, versions: &HashSet<i64>) -> Result<C
         guides.insert((g.get(0)?, g.get(1)?), Guide { buys: serde_json::from_str(&buys).unwrap_or_default(), skills: serde_json::from_str(&skills).unwrap_or_default() });
     }
     let model = Model::build(&rows, &guides, c.shard);
-    Ok(Ctx { rows, guides, model })
+    let mut held = HashMap::new();
+    let mut q = db.prepare("select match_id, hero, held from neutral")?;
+    let mut it = q.query([])?;
+    while let Some(n) = it.next()? { held.insert((n.get(0)?, n.get(1)?), serde_json::from_str(&n.get::<_, String>(2)?).unwrap_or_default()); }
+    Ok(Ctx { held, rows, guides, model })
 }
 
 pub fn page_query(hero: i64, skip: i64) -> String {
     format!("{{heroStats{{guide(heroId:{hero},take:1){{matchCount guides(skip:{skip},take:100){{matchId
-      matchPlayer{{stats{{itemPurchases{{time itemId}}}} abilities{{abilityId time}}}}
+      matchPlayer{{stats{{itemPurchases{{time itemId}} inventoryReport{{neutral0{{itemId}}}}}} abilities{{abilityId time}}}}
       match{{averageRank bracket startDateTime durationSeconds gameVersionId players{{heroId isRadiant isVictory position
         item0Id item1Id item2Id item3Id item4Id item5Id backpack0Id backpack1Id backpack2Id}}}}}}}}}}}}")
 }
@@ -94,6 +101,8 @@ pub fn save_page(db: &mut Connection, hero: i64, guides: &[Value]) -> Result<()>
         learned.sort_by_key(|a| a["time"].as_i64());
         let skills: Vec<&Value> = learned.iter().map(|a| &a["abilityId"]).collect();
         tx.execute("insert or ignore into guides values(?,?,?,?)", params![id, hero, json!(buys).to_string(), json!(skills).to_string()])?;
+        let held = crate::neutral::held(&p["stats"]["inventoryReport"]);
+        if !held.is_empty() { tx.execute("insert or ignore into neutral values(?,?,?)", params![id, hero, json!(held).to_string()])?; }
     }
     tx.commit()
 }

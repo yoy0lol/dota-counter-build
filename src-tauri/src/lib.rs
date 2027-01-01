@@ -2,6 +2,7 @@ pub mod engine;
 pub mod event;
 mod gsi;
 mod mine;
+pub mod neutral;
 pub mod store;
 mod stratz;
 
@@ -33,6 +34,7 @@ struct Core {
     token: Mutex<Option<String>>,
     status: Mutex<Status>,
     data: RwLock<Option<(Arc<Constants>, Arc<Ctx>)>>,
+    pro: RwLock<Option<Arc<neutral::Pro>>>,
     queue: Mutex<VecDeque<i64>>,
     running: tokio::sync::Mutex<()>,
     update: Mutex<Option<(Update, Vec<u8>)>>,
@@ -54,15 +56,20 @@ impl Core {
 
     /// Hero, item and patch lists. Cached for a day; an older copy is used when STRATZ is unreachable.
     async fn constants(&self, token: &str) -> Result<Constants, Error> {
-        let file = self.dir.join("constants.json");
+        let file = self.dir.join("constants-2.json");
         let cached = || fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| Constants::parse(&v));
         let fresh = fs::metadata(&file).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a.as_millis() < DAY as u128);
         if fresh { if let Some(c) = cached() { return Ok(c) } }
         let fetch = async {
-            let mut a = self.api.query(token, "{constants{items{id displayName shortName stat{cost isRecipe neutralItemTier}} heroes{id displayName shortName talents{abilityId slot}} gameVersions{id name}}}").await?;
+            let mut a = self.api.query(token, "{constants{items{id displayName shortName stat{cost isRecipe neutralItemTier}} heroes{id displayName shortName talents{abilityId slot} stats{primaryAttributeEnum}} gameVersions{id name}}}").await?;
             let mut b = self.api.query(token, "{constants{abilities{id name isTalent language{displayName}}}}").await?;
             let mut v = a["constants"].take();
             v["abilities"] = b["constants"]["abilities"].take();
+            // STRATZ no longer fills in neutral tiers. Without Valve's list the app only loses that section.
+            if let Some(mut list) = self.api.public("https://www.dota2.com/datafeed/itemlist", &[("language", "english")]).await {
+                let all = list["result"]["data"]["itemabilities"].take();
+                v["artifacts"] = all.as_array().into_iter().flatten().filter(|i| i["neutral_item_tier"].as_i64().is_some_and(|t| t >= 0)).cloned().collect();
+            }
             Ok(v)
         };
         match fetch.await {
@@ -74,6 +81,20 @@ impl Core {
             Err(Error::BadToken) => Err(Error::BadToken),
             Err(e) => cached().ok_or(e),
         }
+    }
+
+    /// Enchantments from professional games. Refreshed daily; an older copy is used when OpenDota is unreachable.
+    async fn sync_pro(&self, c: &Constants) {
+        let file = self.dir.join("pro-neutral.json");
+        let cached = || fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| neutral::Pro::parse(c, &v));
+        let fresh = fs::metadata(&file).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a.as_millis() < DAY as u128);
+        let mut pro = if fresh { cached() } else { None };
+        if pro.is_none() {
+            let v = self.api.public("https://api.opendota.com/api/explorer", &[("sql", neutral::PRO_QUERY)]).await;
+            pro = v.as_ref().and_then(|v| neutral::Pro::parse(c, v)).filter(|p| p.games > 0);
+            match (&pro, v) { (Some(_), Some(v)) => { let _ = fs::write(&file, v.to_string()); } _ => pro = cached() }
+        }
+        if pro.is_some() { *self.pro.write().unwrap() = pro.map(Arc::new) }
     }
 
     fn rebuild(&self, c: &Arc<Constants>) -> Result<(), Error> {
@@ -169,6 +190,7 @@ impl Core {
         let Some(token) = self.token() else { return self.status(|s| s.needs_token = true) };
         let run = async {
             let c = Arc::new(self.constants(&token).await?);
+            self.sync_pro(&c).await;
             self.rebuild(&c)?;
             let seen = store::synced(&self.db.lock().unwrap()).map_err(|e| Error::Other(e.to_string()))?;
             let due: VecDeque<i64> = c.heroes.iter().map(|h| h.id).filter(|h| now() - seen.get(h).unwrap_or(&0) > DAY).collect();
@@ -220,7 +242,10 @@ fn recommend(app: App, hero: i64, pos: i64, enemies: Vec<i64>) -> Result<Value, 
     let mut q = app.queue.lock().unwrap();
     if let Some(i) = q.iter().position(|h| *h == hero) { q.remove(i); q.push_front(hero) }
     drop(q);
-    Ok(engine::recommend(&c, &ctx, hero, pos, &foes))
+    let mut v = engine::recommend(&c, &ctx, hero, pos, &foes);
+    let pro = app.pro.read().unwrap().clone();
+    v["neutral"] = neutral::show(&c, &ctx, pro.as_deref(), hero, v["pos"].as_i64().unwrap_or(1));
+    Ok(v)
 }
 
 #[tauri::command(async)]
@@ -234,6 +259,23 @@ fn midway(app: App) -> Value {
     let core = app.inner().clone();
     spawn(async move { core.sync_event().await });
     app.event.read().unwrap().as_ref().map_or(Value::Null, |m| m.list())
+}
+
+#[tauri::command]
+fn midway_item(id: i64) -> Value { event::item(id) }
+#[tauri::command]
+fn midway_perks() -> Value { event::tree() }
+
+/// Souvenirs and augments, which only midwaystats publishes. Refreshed twice a day; an older copy is used when it's unreachable.
+#[tauri::command]
+async fn midway_extras(app: App<'_>, hero: i64) -> Result<Value, String> {
+    let file = app.dir.join(format!("midwaystats-{hero}.json"));
+    let cached = || fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| event::extras(&v));
+    let fresh = fs::metadata(&file).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a.as_millis() < DAY as u128 / 2);
+    if fresh { if let Some(v) = cached() { return Ok(v) } }
+    let got = app.api.public(&format!("https://midwaystats.com/data/heroes/{hero}.json"), &[]).await;
+    if let Some((raw, v)) = got.and_then(|v| event::extras(&v).map(|e| (v, e))) { let _ = fs::write(&file, raw.to_string()); return Ok(v) }
+    cached().ok_or_else(|| "Couldn't reach midwaystats.com, which has the souvenir and augment results.".into())
 }
 
 #[tauri::command(async)]
@@ -317,7 +359,7 @@ pub fn run() {
                 api: Client::new(), db: Mutex::new(db), dir, valve: mine::Valve::new(), reading: tokio::sync::Mutex::new(()), event: RwLock::new(None), sampling: tokio::sync::Mutex::new(()),
                 status: Mutex::new(Status { needs_token: token.is_none(), version: app.package_info().version.to_string(), mine: mine::View { has_key: steam_key.is_some(), ..Default::default() }, ..Default::default() }),
                 steam_key: Mutex::new(steam_key),
-                token: Mutex::new(token), data: RwLock::new(None), queue: Mutex::default(), running: tokio::sync::Mutex::new(()), update: Mutex::new(None), game: Mutex::default(),
+                token: Mutex::new(token), data: RwLock::new(None), pro: RwLock::new(None), queue: Mutex::default(), running: tokio::sync::Mutex::new(()), update: Mutex::new(None), game: Mutex::default(),
             });
             let listening = gsi::listen(GameRef(core.clone()));
             core.status(|s| s.dota = gsi::View { installed: gsi::installed(), error: listening.err().map(|e| e.to_string()), ..Default::default() });
@@ -332,7 +374,7 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![status, heroes, recommend, recent, my_games, midway, midway_hero, set_steam_key, set_token, set_on_top, install_update, connect_dota])
+        .invoke_handler(tauri::generate_handler![status, heroes, recommend, recent, my_games, midway, midway_hero, midway_item, midway_perks, midway_extras, set_steam_key, set_token, set_on_top, install_update, connect_dota])
         .run(tauri::generate_context!())
         .expect("failed to start the app");
 }

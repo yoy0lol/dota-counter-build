@@ -4,6 +4,7 @@ A small Windows app that suggests a Dota 2 build for your hero against the enemy
 
 - a build order, from starting items to late game, with typical timings
 - items that winners buy more, or less, against those enemies, and which enemy is the reason
+- neutral items: the best artifact and enchantment for each tier
 - skill order and talents
 - recent games of your hero against that lineup, where you choose which enemies must be in the game
 
@@ -26,9 +27,17 @@ Your hero loads once you've picked. Dota doesn't share enemy picks, so each enem
 
 ## Midway of Madness
 
-**Midway of Madness** covers the co-op event: heroes ranked by win rate, and for each one a six-item winning build, backups, weaker popular items, skill order and best teammates. It uses the same Steam key as My games. The first time you open it, it downloads about five days of recent runs, which takes around ten minutes, and builds appear while it loads.
+**Midway of Madness** covers the co-op event: heroes ranked by win rate, and for each one a six-item winning build, backups, weaker popular items, the best items each round, perks, souvenirs, augments, skill order and best teammates. Click any item to see what it's made of, and tick the heroes you've completed a run with. It uses the same Steam key as My games. The first time you open it, it downloads about five days of recent runs, which takes around ten minutes, and builds appear while it loads.
 
-Items are compared only among runs that reached the end, and against players with about the same gold, because rich runs win more whatever they buy. In a test on unseen runs, players who had four of the six suggested items won 80% of runs that reached the end, against 61% with one. Against equally rich players the gap was about 9 points. Some slots are close calls, and items there can change as new runs come in. Builds are a pattern in past runs, not proof that an item causes the win. Valve's data has no difficulty, souvenirs, augments or purchase times.
+Items are compared only among runs that reached the end, and against players with about the same gold, because rich runs win more whatever they buy. In a test on unseen runs, players who had four of the six suggested items won 80% of runs that reached the end, against 61% with one. Against equally rich players the gap was about 9 points. Some slots are close calls, and items there can change as new runs come in. Builds are a pattern in past runs, not proof that an item causes the win. Valve's data has no difficulty, souvenirs, augments or purchase times, so the other sections come from elsewhere:
+
+- **Best items each round** counts what winning runs bought at each shop visit, in runs parsed by [OpenDota](https://www.opendota.com). It's a snapshot that ships with the app, and the page shows its dates. `tools/rounds.py` makes it. Picks are compared with players of the same hero who had similar gold. On unseen runs, buyers of the first pick won about 3 points more often, so it's a small edge.
+- **Souvenirs and augments** are results from [midwaystats.com](https://midwaystats.com), refreshed when they're over 12 hours old. They cover runs of 30 minutes or more. Small samples are pulled toward the hero's usual win rate. Their icons come from Dota's own files.
+- **Perks** are a guide, not results. No public data records which perks a run had, so the order is worked out from what each perk does and whether the hero wins with attacks or spells.
+
+## Neutral items
+
+Artifacts come from the same Immortal wins as the build. STRATZ doesn't record enchantments, so those come from winning teams in professional games of the last four weeks, from [OpenDota](https://www.opendota.com). Few pro games feature any one hero, so they lean on heroes with the same main attribute and a similar income. The percentages show what winners picked, not a win rate, and each game only offers a few of the options.
 
 ## Match data
 

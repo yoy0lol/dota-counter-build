@@ -1,6 +1,7 @@
 //! Midway of Madness, Dota's co-op event mode: which heroes, items, skills and teammates win.
 //! Built from Valve's own match feed, sampled evenly over the last few days. The feed has each run's result,
-//! final items and skill order. It doesn't have the difficulty, souvenirs or augments.
+//! final items and skill order, but not souvenirs, augments or purchase times. Souvenir and augment results come from
+//! midwaystats.com, and purchases per round from runs parsed by OpenDota (tools/rounds.py).
 use rusqlite::{params, Connection, Result as Sql};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -16,13 +17,26 @@ const FINAL_LEVEL: i64 = 25;
 const PRIOR: f64 = 60.0;
 
 #[derive(Deserialize)]
-struct Item { key: String, name: String, cost: i64, icon: String, antique: bool, parts: Vec<i64> }
+struct Item {
+    key: String, name: String, cost: i64, icon: String, antique: bool, parts: Vec<i64>,
+    #[serde(default)] attrs: Vec<String>, #[serde(default)] text: Vec<(String, String)>, #[serde(default)] into: Vec<i64>,
+    #[serde(default)] cd: String, #[serde(default)] mp: String,
+}
 #[derive(Deserialize)]
 struct Ability { name: String, icon: String }
 #[derive(Deserialize)]
-struct Names { items: HashMap<i64, Item>, abilities: HashMap<i64, Ability> }
+struct Souvenir { name: String, text: String }
+#[derive(Deserialize)]
+struct Node { r#type: String, cost: i64, name: String, text: String }
+#[derive(Deserialize)]
+struct Path { name: String, nodes: Vec<Node> }
+#[derive(Deserialize)]
+struct Names { items: HashMap<i64, Item>, abilities: HashMap<i64, Ability>, souvenirs: HashMap<String, Souvenir>, perks: Vec<Path> }
 /// Taken from the event's own game files, because no public item list includes its items.
 static NAMES: LazyLock<Names> = LazyLock::new(|| serde_json::from_str(include_str!("event-data.json")).expect("event data"));
+
+/// What players bought at each shop visit, from replays OpenDota has read. Made once by tools/rounds.py.
+static ROUNDS: LazyLock<Value> = LazyLock::new(|| serde_json::from_str(include_str!("event-rounds.json")).expect("event rounds"));
 
 fn boots(i: &Item) -> bool { ["boots", "treads", "greaves", "slippers_of", "sabatons"].iter().any(|b| i.key.contains(b)) }
 fn counts(id: i64) -> bool { NAMES.items.get(&id).is_some_and(|i| i.cost >= 2500 || (boots(i) && i.cost >= 1000)) }
@@ -222,10 +236,160 @@ impl Model {
         let backups: Vec<Value> = rest.iter().filter(|p| p.lift >= 0.01).take(6).map(|p| show(p)).collect();
         let weak: Vec<Value> = rest.iter().rev().filter(|p| p.lift <= -0.02 && p.share >= 0.1).take(4).map(|p| show(p)).collect();
         json!({ "id": id, "runs": h.runs.n, "rate": h.runs.rate(), "all": self.all.rate(), "finals": h.finals.n, "finalRate": usual,
+            "perks": perks(self.lean(h), MELEE.contains(&id)), "rounds": rounds(id),
             "build": build.iter().map(show).collect::<Vec<_>>(), "backups": backups, "weak": weak,
             "skills": h.skills.iter().map(|a| json!({ "name": NAMES.abilities[a].name, "icon": NAMES.abilities[a].icon })).collect::<Vec<_>>(),
             "mates": h.mates.iter().take(6).map(|(b, n, r)| json!({ "id": b, "games": n, "rate": r })).collect::<Vec<_>>() })
     }
+}
+
+impl Model {
+    /// How much a hero's winners rely on attacks rather than spells: 1 is all attacks, 0 is all spells.
+    fn lean(&self, h: &Hero) -> f64 {
+        let has = |i: &Item, w: &[&str]| i.attrs.iter().any(|a| w.iter().any(|w| a.contains(w)) && !a.contains("Spell Lifesteal"));
+        let (mut hit, mut cast) = (1.0, 1.0);
+        for p in &h.picks {
+            let i = &NAMES.items[&p.id];
+            if has(i, &["Attack Speed", " Damage", "Lifesteal", "Attack Range"]) { hit += p.in_wins * 10.0 }
+            if has(i, &["Spell Amp", "Mana Regen", "Intelligence", "Cooldown Reduction", "Cast Range"]) { cast += p.in_wins * 10.0 }
+        }
+        hit / (hit + cast)
+    }
+}
+
+const MELEE: [i64; 14] = [2, 23, 55, 70, 71, 95, 98, 104, 126, 129, 135, 136, 145, 155];
+
+/// What one perk is worth. No public data records which perks a run had, so these weights are a judgement:
+/// extra lives and shop slots first, then whatever fits how the hero deals damage.
+fn worth(path: &str, i: usize, lean: f64, melee: bool, luck: bool) -> f64 {
+    let (hit, cast) = (0.2 + lean * 1.1, 0.2 + (1.0 - lean) * 1.1);
+    let v = match path {
+        "Resources" => [1.0, 0.3 + 0.4 * cast, 0.3, 5.5, 0.6, 0.4 + 0.9 * cast, 2.2, 7.5][i],
+        "Power" => [1.3, 1.3, 1.0, 3.0, 1.3, 1.9, 1.6, 4.2][i],
+        "Attack" => hit * [1.0, 0.9, 0.8, if melee { 1.5 } else { 2.9 }, 1.9, 1.9, 1.3, 6.5][i],
+        "Spells" => cast * [0.7, 1.1, 0.7, 3.7, 1.2, 3.4, 1.2, 6.0][i],
+        "Survival" => (if melee { 1.25 } else { 1.0 }) * [0.5, 0.4, 0.9, 2.0, 0.4, 0.9, 0.4, 3.0][i],
+        "Shop" => [0.5, 0.4, 0.5, 2.8, 1.5, 0.9, 1.4, 6.8][i],
+        "Discounts" => [0.3, 0.2, 0.3, 2.5, 0.4, 0.8, 0.4, 4.5][i],
+        _ => [0.5, 0.5, 0.5, 2.6, 1.0, 1.0, 1.0, 4.5][i],
+    };
+    v * match (luck, path) { (true, "Fortune") => 2.2, (true, "Shop") => 1.6, _ => 1.0 }
+}
+
+/// The order to buy perks in. Each path has to be bought from its start, so the next purchase is the stretch
+/// of a path that gives the most per point.
+fn order(lean: f64, melee: bool, luck: bool) -> Vec<(usize, usize)> {
+    let mut at = vec![0; NAMES.perks.len()];
+    let mut out = Vec::new();
+    while let Some((p, end, _)) = NAMES.perks.iter().enumerate().flat_map(|(p, path)| {
+        let (from, mut cost, mut v) = (at[p], 0, 0.0);
+        (from..path.nodes.len()).map(|i| { cost += path.nodes[i].cost; v += worth(&path.name, i, lean, melee, luck); (p, i + 1, v / cost as f64) }).collect::<Vec<_>>()
+    }).max_by(|a, b| a.2.total_cmp(&b.2).then(b.0.cmp(&a.0))) {
+        out.extend((at[p]..end).map(|i| (p, i)));
+        at[p] = end;
+    }
+    out
+}
+fn perks(lean: f64, melee: bool) -> Value {
+    json!({ "lean": lean, "best": order(lean, melee, false), "luck": order(lean, melee, true) })
+}
+/// The perk tree itself, the same for every hero.
+pub fn tree() -> Value {
+    NAMES.perks.iter().map(|p| json!({ "name": p.name, "nodes": p.nodes.iter().map(|n| json!({ "type": n.r#type, "cost": n.cost, "name": n.name, "text": n.text })).collect::<Vec<_>>() })).collect()
+}
+
+fn rounds(hero: i64) -> Value {
+    let (r, h) = (&*ROUNDS, &ROUNDS["heroes"][hero.to_string()]);
+    if h.is_null() { return Value::Null }
+    let shops: Vec<Value> = r["shops"].as_array().into_iter().flatten().enumerate().map(|(s, shop)| {
+        let items: Vec<Value> = h["shops"][s].as_array().into_iter().flatten().filter_map(|i| {
+            let mut v = info(i[0].as_i64()?);
+            v["share"] = i[1].clone();
+            v["edge"] = i[2].clone();
+            v["games"] = i[3].clone();
+            Some(v)
+        }).collect();
+        json!({ "name": shop["name"], "after": shop["after"], "gold": h["gold"][s], "max": shop["max"], "items": items })
+    }).collect();
+    json!({ "runs": h["runs"], "wins": h["wins"], "from": r["from"], "to": r["to"], "shops": shops })
+}
+
+/// Everything about one item: what it gives, what it's made of, and what it can become.
+pub fn item(id: i64) -> Value {
+    let Some(i) = NAMES.items.get(&id) else { return Value::Null };
+    fn made(id: i64, depth: usize) -> Value {
+        let mut v = info(id);
+        let Some(i) = NAMES.items.get(&id) else { return v };
+        let parts: Vec<&i64> = i.parts.iter().filter(|p| !NAMES.items.get(p).is_some_and(|x| x.key.starts_with("recipe"))).collect();
+        if depth < 4 { v["parts"] = parts.iter().map(|p| made(**p, depth + 1)).collect() }
+        v["recipe"] = json!(if parts.is_empty() { 0 } else { (i.cost - parts.iter().filter_map(|p| NAMES.items.get(p)).map(|p| p.cost).sum::<i64>()).max(0) });
+        v
+    }
+    let mut v = made(id, 0);
+    v["attrs"] = json!(i.attrs);
+    v["text"] = json!(i.text);
+    v["cd"] = json!(i.cd);
+    v["mp"] = json!(i.mp);
+    v["antique"] = json!(i.antique);
+    v["into"] = i.into.iter().filter(|j| NAMES.items.get(j).is_some_and(|x| !x.name.is_empty())).map(|j| info(*j)).collect();
+    v
+}
+
+/// Ranks souvenirs and augments from midwaystats' published numbers. Small samples lean toward the hero's usual rate.
+/// Icons for souvenirs and augments that Valve's image server doesn't have. They ship with the app, in ui/event.
+#[derive(Deserialize)]
+struct Art { art: HashSet<String>, souvenirs: HashMap<String, String> }
+static ART: LazyLock<Art> = LazyLock::new(|| serde_json::from_str(include_str!("event-art.json")).expect("event-art.json"));
+
+/// "event/name" for an icon that ships with the app, "abilities/name" for one from Valve's server.
+fn icon(img: &str) -> Option<String> {
+    let name = img.rsplit('/').next()?.split('.').next()?;
+    if ART.art.contains(name) { return Some(format!("event/{name}")) }
+    (img.contains("/abilities/") && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).then(|| format!("abilities/{name}"))
+}
+
+/// Augments that go in an item instead of changing an ability. The stats site lists these without an explanation.
+fn socketed(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "item_stat_bonus" => "Goes in an item's socket. Raises that item's stats and passive effects by 25 / 50 / 75 / 100%",
+        "item_active_bonus" => "Goes in an item's socket. Raises the values of that item's active ability by 30 / 55 / 80 / 105%",
+        "item_extra_charge" => "Goes in an item's socket. Gives that item's active ability a second charge. Top level only",
+        "support_all" => "Goes in an item's socket. Makes every other augment in that item 0 / 15 / 25 / 35% stronger",
+        "support_adjacent" => "Goes in an item's socket. Makes the augments directly above and below it 25 / 50 / 75 / 100% stronger",
+        _ => return None,
+    })
+}
+
+pub fn extras(v: &Value) -> Option<Value> {
+    let clean = |k: &str, cut: &str| k.strip_prefix(cut).map(str::to_string);
+    let (s, a) = (&v["souvenirs"], &v["augments"]);
+    let rank = |rows: &Value, usual: f64, prior: f64| -> Vec<(f64, f64, Value)> {
+        let mut out: Vec<_> = rows.as_array().into_iter().flatten().filter_map(|r| {
+            let (n, rate) = (r["runs"].as_f64()?, r["win_rate"].as_f64()?);
+            Some(((rate * n + usual * prior) / (n + prior), n, r.clone()))
+        }).collect();
+        out.sort_by(|a, b| b.0.total_cmp(&a.0));
+        out
+    };
+    let (su, au) = (s["win_rate"].as_f64()?, a["win_rate"].as_f64()?);
+    let show = |(rate, n, r): &(f64, f64, Value)| {
+        let k = clean(r["key"].as_str()?, "item_dark_carnival_relic_")?;
+        let known = NAMES.souvenirs.get(&k);
+        let name = known.map(|x| x.name.as_str()).filter(|n| !n.is_empty()).or(r["name"].as_str())?;
+        let art = ART.souvenirs.get(&k).map(|a| format!("event/{a}")).or_else(|| icon(r["img"].as_str()?));
+        Some(json!({ "name": name, "icon": art, "text": known.map_or("", |x| &x.text), "rate": rate, "games": n, "share": r["pick_rate"] }))
+    };
+    let souvenirs: Vec<Value> = rank(&s["starting"], su, 80.0).iter().filter(|x| x.1 >= 40.0).filter_map(show).collect();
+    let later: Vec<Value> = rank(&s["later"], s["later_win_rate"].as_f64().unwrap_or(su), 80.0).iter().filter(|x| x.1 >= 40.0).filter_map(show).collect();
+    let augments: Vec<Value> = rank(&a["rows"], au, 80.0).iter().filter_map(|(rate, n, r)| {
+        let k = clean(r["key"].as_str()?, "item_dark_carnival_affix_")?;
+        // Curses come with a souvenir, and carnival characters hand out theirs at random, so neither is a choice.
+        if k.starts_with("eldritch_") || k.starts_with("event_npc_") || *n < 60.0 { return None }
+        let gives = socketed(&k).map_or_else(|| r["attrs"].clone(), |t| json!([t]));
+        let of = k.strip_prefix("relic_").and_then(|k| NAMES.souvenirs.iter().filter(|(s, _)| k.starts_with(s.as_str())).max_by_key(|(s, _)| s.len())).map(|(_, s)| s.name.clone());
+        Some(json!({ "name": r["name"].as_str()?.replace(":\\N", ""), "gives": gives, "level": r["level"], "rate": rate, "games": n, "share": r["pick_rate"], "needs": of, "icon": r["img"].as_str().and_then(icon) }))
+    }).collect();
+    Some(json!({ "updated": v["updated"], "souvenirs": souvenirs, "later": later, "augments": augments, "souvenirRate": su, "augmentRate": au, "souvenirRuns": s["runs"], "augmentRuns": a["runs"] }))
 }
 
 #[cfg(test)]
@@ -255,6 +419,60 @@ mod tests {
         let lift = |id| m.heroes[&1].picks.iter().find(|p| p.id == id).unwrap().lift;
         assert!(lift(SATANIC).abs() < 0.03, "{}", lift(SATANIC));
         assert!(lift(DAEDALUS) > 0.06, "{}", lift(DAEDALUS));
+    }
+    #[test]
+    fn rounds_cover_every_hero_with_known_items() {
+        let shops = ROUNDS["shops"].as_array().unwrap();
+        assert_eq!(shops.len(), 11);
+        let heroes = ROUNDS["heroes"].as_object().unwrap();
+        assert_eq!(heroes.len(), 31);
+        for (id, h) in heroes {
+            assert_eq!(h["shops"].as_array().unwrap().len(), 11, "hero {id}");
+            for row in h["shops"].as_array().unwrap().iter().flat_map(|s| s.as_array().unwrap()) {
+                assert!(!item(row[0].as_i64().unwrap()).is_null(), "hero {id}: {row}");
+                assert!((0.0..=1.0).contains(&row[1].as_f64().unwrap()));
+            }
+        }
+    }
+    #[test]
+    fn icons_are_all_in_the_app() {
+        for a in &ART.art { assert!(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../ui/event/{a}.webp")).exists(), "{a}"); }
+        for k in NAMES.souvenirs.keys() { assert!(ART.art.contains(&ART.souvenirs[k]), "{k}"); }
+        assert_eq!(icon("/event/dark_carnival_affix_support_all.webp").as_deref(), Some("event/dark_carnival_affix_support_all"));
+        assert_eq!(icon("https://cdn/abilities/axe_berserkers_call.png").as_deref(), Some("abilities/axe_berserkers_call"));
+        assert_eq!(icon("https://elsewhere/x.png"), None);
+    }
+    #[test]
+    fn perks_follow_each_path_and_the_hero() {
+        for luck in [false, true] {
+            let o = order(0.9, false, luck);
+            assert_eq!(o.len(), 64);
+            let mut at = [0; 8];
+            for (p, i) in &o { assert_eq!(at[*p], *i); at[*p] += 1 }
+        }
+        let spent = |lean: f64, name: &str| order(lean, false, false).iter().scan(0, |s, x| { *s += NAMES.perks[x.0].nodes[x.1].cost; Some((*s, x.0)) }).filter(|(s, p)| *s <= 40 && NAMES.perks[*p].name == name).count();
+        assert!(spent(0.9, "Attack") > spent(0.1, "Attack"));
+        assert!(spent(0.1, "Spells") > spent(0.9, "Spells"));
+        assert_eq!(NAMES.perks.iter().flat_map(|p| &p.nodes).map(|n| n.cost).sum::<i64>(), 146);
+    }
+    #[test]
+    fn items_break_down_into_their_parts() {
+        let e = item(100);
+        assert_eq!(e["name"], "Eul's Scepter of Divinity");
+        assert_eq!(e["parts"].as_array().unwrap().len(), 3);
+        assert_eq!(e["recipe"], 675);
+        assert!(e["into"].as_array().unwrap().iter().any(|i| i["name"] == "Wind Waker"));
+        for (id, i) in &NAMES.items { for p in &i.parts { assert!(NAMES.items.contains_key(p), "{id} {p}") } }
+    }
+    #[test]
+    fn rare_souvenirs_dont_outrank_proven_ones() {
+        let row = |k: &str, n: i64, r: f64| json!({ "key": k, "name": "x", "runs": n, "win_rate": r, "pick_rate": 0.1, "level": 2.0, "attrs": [], "img": "" });
+        let v = json!({ "updated": "", "souvenirs": { "runs": 3000, "win_rate": 0.6, "later_win_rate": 0.6, "later": [], "starting": [row("item_dark_carnival_relic_side_gunner", 41, 0.72), row("item_dark_carnival_relic_spread_shooter", 1763, 0.68)] },
+            "augments": { "runs": 3000, "win_rate": 0.6, "rows": [row("item_dark_carnival_affix_eldritch_agility", 900, 0.9), row("item_dark_carnival_affix_relic_spread_shooter_extra_targets", 900, 0.7)] } });
+        let e = extras(&v).unwrap();
+        assert_eq!(e["souvenirs"][0]["name"], "Spread Shooter");
+        assert_eq!(e["augments"].as_array().unwrap().len(), 1);
+        assert_eq!(e["augments"][0]["needs"], "Spread Shooter");
     }
     #[test]
     fn one_pair_of_boots_and_no_leftover_parts() {

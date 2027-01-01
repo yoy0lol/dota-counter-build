@@ -118,7 +118,7 @@ mod tests {
             "players": [{ "account_id": 42, "player_slot": slot, "hero_id": 8, "kills": 1, "deaths": 2, "assists": 3, "item_0": 0 }, { "account_id": 7, "player_slot": 128 - slot, "hero_id": 9 }] });
         for g in [game(1, 0, true, 7), game(2, 128, true, 7), game(3, 128, false, 7), game(4, 0, true, 12)] { assert!(save(&db, 42, &g).unwrap()) }
         assert!(!save(&db, 99, &game(5, 0, true, 7)).unwrap());
-        let c = Constants { items: Default::default(), abilities: Default::default(), heroes: vec![], versions: vec![], shard: 0 };
+        let c = Constants { items: Default::default(), abilities: Default::default(), heroes: vec![], versions: vec![], shard: 0, artifacts: Default::default() };
         let ids = |hero, ranked| games(&db, &c, 42, hero, ranked, 10).unwrap()["games"].as_array().unwrap().iter().map(|g| (g["match"].as_i64().unwrap(), g["win"].as_bool().unwrap())).collect::<Vec<_>>();
         assert_eq!((ids(0, false), ids(0, true), ids(9, false)), (vec![(4, true), (3, true), (2, false), (1, true)], vec![(3, true), (2, false), (1, true)], vec![]));
         let all = games(&db, &c, 42, 0, false, 1).unwrap();

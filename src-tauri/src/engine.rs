@@ -23,7 +23,7 @@ const BOOTS: &[&str] = &[
 
 pub struct Item { pub key: String, pub name: String, pub cost: i64, pub boots: bool, pub full: bool, pub recipe: bool }
 pub struct Ability { pub key: String, pub name: String, pub talent: bool }
-pub struct Hero { pub id: i64, pub key: String, pub name: String, pub talents: HashMap<i64, i64> }
+pub struct Hero { pub attr: String, pub id: i64, pub key: String, pub name: String, pub talents: HashMap<i64, i64> }
 pub struct Constants {
     pub items: HashMap<i64, Item>,
     pub abilities: HashMap<i64, Ability>,
@@ -31,6 +31,8 @@ pub struct Constants {
     /// (id, name), newest first
     pub versions: Vec<(i64, String)>,
     pub shard: i64,
+    /// Neutral artifacts in the current rotation, and their tier counted from 0
+    pub artifacts: HashMap<i64, usize>,
 }
 pub struct Row { pub game: i64, pub start: i64, pub dur: i64, pub hero: i64, pub pos: i64, pub inv: Vec<i64>, pub allies: Vec<i64>, pub enemies: Vec<i64> }
 pub struct Guide { pub buys: Vec<(i64, i64)>, pub skills: Vec<i64> }
@@ -55,13 +57,14 @@ impl Constants {
             talent: a["isTalent"].as_bool().unwrap_or(false),
         }))).collect();
         let heroes = c["heroes"].as_array()?.iter().filter_map(|h| Some(Hero {
-            id: h["id"].as_i64()?, key: text(&h["shortName"]), name: h["displayName"].as_str()?.to_string(),
+            attr: text(&h["stats"]["primaryAttributeEnum"]), id: h["id"].as_i64()?, key: text(&h["shortName"]), name: h["displayName"].as_str()?.to_string(),
             talents: h["talents"].as_array().into_iter().flatten().filter_map(|t| Some((t["slot"].as_i64()?, t["abilityId"].as_i64()?))).collect(),
         })).collect();
         let mut versions: Vec<_> = c["gameVersions"].as_array()?.iter().filter_map(|v| Some((v["id"].as_i64()?, v["name"].as_str()?.to_string()))).collect();
         versions.sort_by(|a, b| b.0.cmp(&a.0));
         let shard = c["items"].as_array()?.iter().find(|i| i["shortName"] == "aghanims_shard")?["id"].as_i64()?;
-        Some(Self { items, abilities, heroes, versions, shard })
+        let artifacts = c["artifacts"].as_array().into_iter().flatten().filter_map(|i| Some((i["id"].as_i64()?, usize::try_from(i["neutral_item_tier"].as_i64()?).ok()?))).collect();
+        Some(Self { items, abilities, heroes, versions, shard, artifacts })
     }
     pub fn info(&self, id: i64) -> Value {
         match self.items.get(&id) {
@@ -129,7 +132,8 @@ fn top<K: Clone>(m: &IndexMap<K, u32>) -> Option<(K, u32)> {
     best.map(|(k, n)| (k.clone(), n))
 }
 
-pub struct Ctx { pub rows: Vec<Row>, pub guides: Guides, pub model: Model }
+/// `held` is (game, hero) -> how many minutes the player held each neutral artifact.
+pub struct Ctx { pub held: HashMap<(i64, i64), Vec<(i64, i64)>>, pub rows: Vec<Row>, pub guides: Guides, pub model: Model }
 
 pub fn recommend(c: &Constants, ctx: &Ctx, hero: i64, wanted: i64, enemies: &[i64]) -> Value {
     let model = &ctx.model;
@@ -315,8 +319,8 @@ mod tests {
         let row = |game, hero, enemies: [i64; 5]| Row { game, start: game, dur: 1800, hero, pos: 1, inv: vec![], allies: vec![20, 21, 22, 23], enemies: enemies.to_vec() };
         let rows = vec![row(1, 9, [1, 2, 3, 4, 5]), row(2, 9, [1, 2, 6, 7, 8]), row(3, 9, [1, 6, 7, 8, 10]), row(4, 9, [6, 7, 8, 10, 11]), row(5, 8, [1, 2, 3, 4, 5])];
         let guides = Guides::new();
-        let ctx = Ctx { model: Model::build(&rows, &guides, 0), rows, guides };
-        let c = Constants { items: HashMap::new(), abilities: HashMap::new(), heroes: vec![], versions: vec![], shard: 0 };
+        let ctx = Ctx { model: Model::build(&rows, &guides, 0), held: HashMap::new(), rows, guides };
+        let c = Constants { items: HashMap::new(), abilities: HashMap::new(), heroes: vec![], versions: vec![], shard: 0, artifacts: Default::default() };
         let run = |foes: &[i64], must: &[i64]| {
             let v = recent(&c, &ctx, 9, foes, must, 10);
             (v["games"].as_array().unwrap().iter().map(|g| g["match"].as_i64().unwrap()).collect::<Vec<_>>(), v["counts"].clone())
